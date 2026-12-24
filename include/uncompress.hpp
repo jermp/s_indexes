@@ -1,6 +1,8 @@
 #pragma once
 
 #include "constants.hpp"
+#include "util.hpp"
+#include "s_sequence.hpp"
 
 namespace sliced {
 
@@ -24,14 +26,15 @@ inline void uncompress_sparse_block(uint8_t const* begin, int cardinality,
         "jnz 1b"
         : [ begin ] "+&r"(begin), [ load ] "=&r"(load), [ pos ] "=&r"(pos),
           [ offset ] "=&r"(offset)
-        : [ end ] "r"(end), [ out ] "r"(out), [ shift ] "r"(shift));
+        : [ end ] "r"(end), [ out ] "r"(out), [ shift ] "r"(shift)
+        : "memory", "cc");
 }
 
 inline void uncompress_dense_block(uint8_t const* begin, uint64_t* out) {
     memcpy(out, begin, constants::block_size / 8);
 }
 
-void uncompress_sparse_chunk(uint8_t const* begin, int blocks, uint64_t* out) {
+inline void uncompress_sparse_chunk(uint8_t const* begin, int blocks, uint64_t* out) {
     assert(blocks >= 1 and blocks <= 256);
     uint8_t const* data = begin + blocks * 2;
     uint64_t* bitmap = out;
@@ -91,7 +94,7 @@ inline size_t uncompress_chunk(s_sequence::iterator const& it, uint64_t* out) {
     return it.cardinality();
 }
 
-size_t s_sequence::uncompress(uint64_t* out) const {
+inline size_t s_sequence::uncompress(uint64_t* out) const {
     auto it = begin();
     size_t uncompressed = 0;
     uint16_t prev = 0;

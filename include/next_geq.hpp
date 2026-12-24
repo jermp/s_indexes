@@ -1,5 +1,8 @@
 #pragma once
 
+#include "util.hpp"
+#include "s_sequence.hpp"
+
 namespace sliced {
 
 #define BLOCK_MIN                                                            \
@@ -34,7 +37,7 @@ namespace sliced {
     }                                                                          \
     return value + it.base();
 
-uint32_t next_geq_sparse_block(uint8_t const* begin, int cardinality,
+inline uint32_t next_geq_sparse_block(uint8_t const* begin, int cardinality,
                                uint32_t value) {
     for (int i = 0; i != cardinality; ++i) {
         if (begin[i] >= value) return begin[i];
@@ -42,7 +45,7 @@ uint32_t next_geq_sparse_block(uint8_t const* begin, int cardinality,
     return constants::not_found;
 }
 
-uint32_t max_value_in_bitmap(uint8_t const* data, size_t size_in_64bit_words) {
+inline uint32_t max_value_in_bitmap(uint8_t const* data, size_t size_in_64bit_words) {
     uint64_t const* bitmap = reinterpret_cast<uint64_t const*>(data);
     for (int32_t i = size_in_64bit_words - 1; i >= 0; --i) {
         uint64_t w = bitmap[i];
@@ -54,7 +57,7 @@ uint32_t max_value_in_bitmap(uint8_t const* data, size_t size_in_64bit_words) {
     return 0;
 }
 
-uint32_t min_value_in_bitmap(uint8_t const* data, size_t size_in_64bit_words) {
+inline uint32_t min_value_in_bitmap(uint8_t const* data, size_t size_in_64bit_words) {
     uint64_t const* bitmap = reinterpret_cast<uint64_t const*>(data);
     for (uint32_t i = 0; i != size_in_64bit_words; ++i) {
         uint64_t w = bitmap[i];
@@ -63,7 +66,7 @@ uint32_t min_value_in_bitmap(uint8_t const* data, size_t size_in_64bit_words) {
     return 0;
 }
 
-uint32_t next_geq_bitmap(uint8_t const* data, uint32_t size_in_64bit_words,
+inline uint32_t next_geq_bitmap(uint8_t const* data, uint32_t size_in_64bit_words,
                          uint32_t value) {
     uint64_t const* bitmap = reinterpret_cast<uint64_t const*>(data);
     uint32_t k = value / 64;
@@ -78,7 +81,7 @@ uint32_t next_geq_bitmap(uint8_t const* data, uint32_t size_in_64bit_words,
     return k * 64 + __builtin_ctzll(word);
 }
 
-uint32_t max_value_in_block(uint8_t const* begin, uint8_t const* data) {
+inline uint32_t max_value_in_block(uint8_t const* begin, uint8_t const* data) {
     int c = *(begin + 1);
     if (LIKELY(c < 30)) {  // block type is sparse
         return *(data + c);
@@ -86,22 +89,16 @@ uint32_t max_value_in_block(uint8_t const* begin, uint8_t const* data) {
     return max_value_in_bitmap(data, constants::block_size_in_64bit_words);
 }
 
-uint32_t next_geq_sparse_chunk(uint8_t const* begin, int blocks,
+inline uint32_t next_geq_sparse_chunk(uint8_t const* begin, int blocks,
                                uint32_t value) {
     assert(blocks >= 1 and blocks <= 256);
     uint8_t const* data = begin + blocks * 2;
     uint8_t const* end = data;
     uint32_t block_id = value >> 8;
-    uint32_t id = *begin;
-
-    while (id < block_id and begin != end) {
-        int c = *(begin + 1) + 1;
-        data += BYTES_BY_CARDINALITY(c);
-        begin += 2;
-        id = *begin;
-    }
+    seek_block(begin, end, data, block_id);
 
     if (begin != end) {
+        uint32_t id = *begin;
         uint32_t base = id * 256;
         if (base >= value) {  // saturate
             BLOCK_MIN
@@ -131,7 +128,7 @@ uint32_t next_geq_sparse_chunk(uint8_t const* begin, int blocks,
     return constants::not_found;
 }
 
-uint32_t min_value_in_sparse_chunk(uint8_t const* begin, int blocks) {
+inline uint32_t min_value_in_sparse_chunk(uint8_t const* begin, int blocks) {
     assert(blocks >= 1 and blocks <= 256);
     uint8_t const* data = begin + blocks * 2;
     uint32_t id = *begin;
@@ -139,7 +136,7 @@ uint32_t min_value_in_sparse_chunk(uint8_t const* begin, int blocks) {
     BLOCK_MIN
 }
 
-uint32_t s_sequence::next_geq(uint32_t value) const {
+inline uint32_t s_sequence::next_geq(uint32_t value) const {
     auto it = begin();
     uint32_t chunk_id = value >> 16;
     it.skip_to_value(chunk_id);

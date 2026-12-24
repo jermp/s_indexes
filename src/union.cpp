@@ -13,7 +13,7 @@ void perf_union(char const* binary_filename,
     s_index index;
     index.mmap(binary_filename);
 
-    std::vector<uint32_t> out(index.universe());
+    std::vector<uint32_t> out(index.universe() + constants::output_slack);
     size_t total = 0;
     std::cout << "performing " << queries.size() << " pairwise-unions..."
               << std::endl;

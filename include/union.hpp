@@ -20,7 +20,7 @@ namespace sliced {
     data_##ptr += bytes;                                            \
     ptr += 2;
 
-size_t ss_union_block(uint8_t const* l, uint8_t const* r, int card_l,
+inline size_t ss_union_block(uint8_t const* l, uint8_t const* r, int card_l,
                       int card_r, uint32_t base, uint32_t* out) {
     assert(card_l > 0 and
            card_l <= int(constants::block_sparseness_threshold - 2));
@@ -52,17 +52,17 @@ size_t ss_union_block(uint8_t const* l, uint8_t const* r, int card_l,
         size += decode_sparse_block(l, end_l - l, base, out + size);
     }
 
-    if (r != end_l) {
+    if (r != end_r) {
         size += decode_sparse_block(r, end_r - r, base, out + size);
     }
 
     return size;
 }
 
-size_t ds_union_block(uint8_t const* l, uint8_t const* r, int cardinality,
+inline size_t ds_union_block(uint8_t const* l, uint8_t const* r, int cardinality,
                       uint32_t base, uint32_t* out) {
-    static uint64_t x[4];
-    memcpy(x, reinterpret_cast<uint64_t const*>(l), constants::block_size / 8);
+    uint64_t x[4];
+    memcpy(x, l, constants::block_size / 8);
     uncompress_sparse_block(r, cardinality, x);
     return or_bitmaps(l, reinterpret_cast<uint8_t const*>(x),
                       constants::block_size_in_64bit_words, base, out);
@@ -77,7 +77,7 @@ inline uint32_t decode_block(uint8_t const* data, int type, int cardinality,
                          constants::block_size_in_64bit_words, base, out);
 }
 
-size_t ss_union_chunk(uint8_t const* l, uint8_t const* r, int blocks_l,
+inline size_t ss_union_chunk(uint8_t const* l, uint8_t const* r, int blocks_l,
                       int blocks_r, uint32_t base, uint32_t* out) {
     assert(blocks_l >= 1 and blocks_l <= 256);
     assert(blocks_r >= 1 and blocks_r <= 256);
@@ -155,16 +155,33 @@ size_t ss_union_chunk(uint8_t const* l, uint8_t const* r, int blocks_l,
     return size_t(out - in);
 }
 
-size_t ds_union_chunk(uint8_t const* l, uint8_t const* r, int blocks_r,
-                      uint32_t base, uint32_t* out) {
-    static std::vector<uint64_t> x(1024);
-    std::fill(x.begin(), x.end(), 0);
-    uncompress_sparse_chunk(r, blocks_r, x.data());
-    return or_bitmaps(l, reinterpret_cast<uint8_t const*>(x.data()),
-                      constants::chunk_size_in_64bit_words, base, out);
+/* l is a bitmap of 2^16 bits, r is a sparse chunk */
+inline size_t ds_union_chunk(uint8_t const* l, uint8_t const* r, int blocks_r,
+                             uint32_t base, uint32_t* out) {
+    static thread_local std::vector<uint64_t> x(
+        constants::chunk_size_in_64bit_words);
+    memcpy(x.data(), l, constants::chunk_size / 8);
+    uint8_t const* data = r + blocks_r * 2;
+    uint8_t const* end = data;
+    for (; r != end; r += 2) {
+        const int c = *(r + 1) + 1;
+        uint64_t* block =
+            x.data() + *r * constants::block_size_in_64bit_words;
+        if (LIKELY(c < 31)) {
+            uncompress_sparse_block(data, c, block);
+            data += c;
+        } else {
+            for (uint32_t k = 0; k != 4; ++k) {
+                block[k] |= load_word(data + 8 * k);
+            }
+            data += 32;
+        }
+    }
+    return decode_bitmap(x.data(), constants::chunk_size_in_64bit_words, base,
+                         out);
 }
 
-size_t pairwise_union(s_sequence const& l, s_sequence const& r, uint32_t* out) {
+inline size_t pairwise_union(s_sequence const& l, s_sequence const& r, uint32_t* out) {
     auto it_l = l.begin();
     auto it_r = r.begin();
     uint32_t* in = out;

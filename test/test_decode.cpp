@@ -18,7 +18,7 @@ void test(char const* binary_filename, parameters const& params) {
     uint32_t const* data = input.data();
     assert(data[0] == 1);
     std::cout << "universe size: " << index.universe() << std::endl;
-    std::vector<uint32_t> out(index.universe());
+    std::vector<uint32_t> out(index.universe() + constants::output_slack);
     size_t k = 0;
     bool good = true;
 

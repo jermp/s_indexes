@@ -14,7 +14,7 @@ void test(char const* binary_filename, std::vector<query> const& queries) {
     index.mmap(binary_filename);
 
     uint64_t universe = index.universe();
-    std::vector<uint32_t> out(universe);
+    std::vector<uint32_t> out(universe + constants::output_slack);
     std::vector<uint32_t> i(universe);
     std::vector<uint32_t> j(universe);
     std::vector<uint32_t> expected(universe);

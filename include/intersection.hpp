@@ -6,9 +6,28 @@
 #include "util.hpp"
 #include "decode.hpp"
 #include "uncompress.hpp"
+#if !SLICED_AVX512
 #include "table.hpp"
+#endif
 
 namespace sliced {
+
+#if SLICED_AVX512
+
+inline size_t ss_intersect_block(uint8_t const* l, uint8_t const* r, int card_l,
+                                 int card_r, uint32_t base, uint32_t* out) {
+    assert(card_l > 0 and
+           card_l <= int(constants::block_sparseness_threshold - 2));
+    assert(card_r > 0 and
+           card_r <= int(constants::block_sparseness_threshold - 2));
+    const uint32_t m = common_bytes(l, card_l, r, card_r);
+    const uint32_t n = _mm_popcnt_u32(m);
+    decode_bytes(pack_bytes(m, _mm256_loadu_si256((__m256i const*)r)), n, base,
+                 out);
+    return n;
+}
+
+#else
 
 #define INIT                                          \
     __m256i base_v = _mm256_set1_epi32(base);         \
@@ -43,7 +62,7 @@ namespace sliced {
     v_##ptr = _mm_lddqu_si128((__m128i const*)ptr); \
     card_##ptr -= 16;
 
-size_t ss_intersect_block(uint8_t const* l, uint8_t const* r, int card_l,
+inline size_t ss_intersect_block(uint8_t const* l, uint8_t const* r, int card_l,
                           int card_r, uint32_t base, uint32_t* out) {
     assert(card_l > 0 and
            card_l <= int(constants::block_sparseness_threshold - 2));
@@ -84,13 +103,24 @@ size_t ss_intersect_block(uint8_t const* l, uint8_t const* r, int card_l,
     return size;
 }
 
+#endif
+
 inline size_t dd_intersect_block(uint8_t const* l, uint8_t const* r,
                                  uint32_t base, uint32_t* out) {
     return and_bitmaps(l, r, constants::block_size_in_64bit_words, base, out);
 }
 
-size_t ds_intersect_block(uint8_t const* l, uint8_t const* r, int card,
-                          uint32_t base, uint32_t* out) {
+/* l is a bitmap of 256 bits, r is a sorted list of card bytes */
+inline size_t ds_intersect_block(uint8_t const* l, uint8_t const* r, int card,
+                                 uint32_t base, uint32_t* out) {
+#if SLICED_AVX512
+    const __m256i values = _mm256_loadu_si256((__m256i const*)r);
+    const uint32_t m =
+        members(_mm256_loadu_si256((__m256i const*)l), values, card);
+    const uint32_t n = _mm_popcnt_u32(m);
+    decode_bytes(pack_bytes(m, values), n, base, out);
+    return n;
+#else
     uint64_t const* bitmap = reinterpret_cast<uint64_t const*>(l);
     uint32_t k = 0;
     for (int i = 0; i != card; ++i) {
@@ -99,10 +129,12 @@ size_t ds_intersect_block(uint8_t const* l, uint8_t const* r, int card,
         k += bitmap_contains(bitmap, key);
     }
     return k;
+#endif
 }
 
-size_t ss_intersect_chunk(uint8_t const* l, uint8_t const* r, int blocks_l,
-                          int blocks_r, uint32_t base, uint32_t* out) {
+inline size_t ss_intersect_chunk(uint8_t const* l, uint8_t const* r,
+                                 int blocks_l, int blocks_r, uint32_t base,
+                                 uint32_t* out) {
     assert(blocks_l >= 1 and blocks_l <= 256);
     assert(blocks_r >= 1 and blocks_r <= 256);
     uint8_t const* data_l = l + blocks_l * 2;
@@ -112,86 +144,86 @@ size_t ss_intersect_chunk(uint8_t const* l, uint8_t const* r, int blocks_l,
     uint32_t* tmp = out;
 
     while (true) {
-        while (*l < *r) {
-            if (l + 2 == end_l) return size_t(tmp - out);
-            int c = *(l + 1) + 1;
-            data_l += BYTES_BY_CARDINALITY(c);
-            l += 2;
+        seek_block(l, end_l, data_l, *r);
+        if (l == end_l) break;
+        seek_block(r, end_r, data_r, *l);
+        if (r == end_r) break;
+        if (*l != *r) continue;
+
+        const uint32_t b = base + *l * 256;
+        const int cl = *(l + 1) + 1;
+        const int cr = *(r + 1) + 1;
+        int bl = 32;
+        int br = 32;
+        int type_l = type::dense;
+        int type_r = type::dense;
+        if (LIKELY(cl < 31)) {
+            bl = cl;
+            type_l = type::sparse;
         }
-        while (*l > *r) {
-            if (r + 2 == end_r) return size_t(tmp - out);
-            int c = *(r + 1) + 1;
-            data_r += BYTES_BY_CARDINALITY(c);
-            r += 2;
+        if (LIKELY(cr < 31)) {
+            br = cr;
+            type_r = type::sparse;
         }
-        if (*l == *r) {
-            uint8_t id = *l;
-            ++l;
-            ++r;
-            int cl = *l + 1;
-            int cr = *r + 1;
-            int type_l = type::dense;
-            int type_r = type::dense;
-            int bl = 32;
-            int br = 32;
 
-            if (LIKELY(cl < 31)) {
-                bl = cl;
-                type_l = type::sparse;
-            }
-
-            if (LIKELY(cr < 31)) {
-                br = cr;
-                type_r = type::sparse;
-            }
-
-            uint32_t b = base + id * 256;
-            uint32_t n = 0;
-
-            switch (block_pair(type_l, type_r)) {
-                case block_pair(type::sparse, type::sparse):
-                    n = ss_intersect_block(data_l, data_r, cl, cr, b, tmp);
-                    break;
-                case block_pair(type::sparse, type::dense):
-                    n = ds_intersect_block(data_r, data_l, cl, b, tmp);
-                    break;
-                case block_pair(type::dense, type::sparse):
-                    n = ds_intersect_block(data_l, data_r, cr, b, tmp);
-                    break;
-                case block_pair(type::dense, type::dense):
-                    n = and_bitmaps(data_l, data_r,
-                                    constants::block_size_in_64bit_words, b,
-                                    tmp);
-                    break;
-                default:
-                    assert(false);
-                    __builtin_unreachable();
-            }
-
-            tmp += n;
-
-            if (l + 1 == end_l or r + 1 == end_r) return size_t(tmp - out);
-
-            data_l += bl;
-            data_r += br;
-            ++l;
-            ++r;
+        switch (block_pair(type_l, type_r)) {
+            case block_pair(type::sparse, type::sparse):
+                tmp += ss_intersect_block(data_l, data_r, cl, cr, b, tmp);
+                break;
+            case block_pair(type::sparse, type::dense):
+                tmp += ds_intersect_block(data_r, data_l, cl, b, tmp);
+                break;
+            case block_pair(type::dense, type::sparse):
+                tmp += ds_intersect_block(data_l, data_r, cr, b, tmp);
+                break;
+            case block_pair(type::dense, type::dense):
+                tmp += and_bitmaps(data_l, data_r,
+                                   constants::block_size_in_64bit_words, b,
+                                   tmp);
+                break;
+            default:
+                assert(false);
+                __builtin_unreachable();
         }
+
+        data_l += bl;
+        data_r += br;
+        l += 2;
+        r += 2;
+        if (l == end_l or r == end_r) break;
     }
 
     return size_t(tmp - out);
 }
 
-size_t ds_intersect_chunk(uint8_t const* l, uint8_t const* r, int blocks_r,
-                          uint32_t base, uint32_t* out) {
-    static std::vector<uint64_t> x(constants::chunk_size_in_64bit_words);
-    std::fill(x.begin(), x.end(), 0);
-    uncompress_sparse_chunk(r, blocks_r, x.data());
-    return and_bitmaps(l, reinterpret_cast<uint8_t const*>(x.data()),
-                       constants::chunk_size_in_64bit_words, base, out);
+/*
+    l is a bitmap of 2^16 bits, r is a sparse chunk.
+    Only the blocks of r are looked at: no bitmap is built for r.
+*/
+inline size_t ds_intersect_chunk(uint8_t const* l, uint8_t const* r,
+                                 int blocks_r, uint32_t base, uint32_t* out) {
+    assert(blocks_r >= 1 and blocks_r <= 256);
+    uint8_t const* data = r + blocks_r * 2;
+    uint8_t const* end = data;
+    uint32_t* tmp = out;
+    for (; r != end; r += 2) {
+        const uint32_t id = *r;
+        const int c = *(r + 1) + 1;
+        const uint32_t b = base + id * 256;
+        uint8_t const* block = l + id * (constants::block_size / 8);
+        if (LIKELY(c < 31)) {
+            tmp += ds_intersect_block(block, data, c, b, tmp);
+            data += c;
+        } else {
+            tmp += and_bitmaps(block, data,
+                               constants::block_size_in_64bit_words, b, tmp);
+            data += 32;
+        }
+    }
+    return size_t(tmp - out);
 }
 
-size_t pairwise_intersection(s_sequence const& l, s_sequence const& r,
+inline size_t pairwise_intersection(s_sequence const& l, s_sequence const& r,
                              uint32_t* out) {
     auto it_l = l.begin();
     auto it_r = r.begin();

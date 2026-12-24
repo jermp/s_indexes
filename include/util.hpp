@@ -2,7 +2,10 @@
 
 #include <cmath>  // for log2 and ceil
 #include <cstring>
+#include <iostream>
+#include <string>
 #include "constants.hpp"
+#include "simd.hpp"
 
 namespace sliced {
 
@@ -13,29 +16,51 @@ namespace sliced {
 
 #define LIKELY(x) __builtin_expect(!!(x), 1)
 
-#define OPERATE_BITMAPS(OP, l, r, size_in_64bit_words, base, out)    \
-    uint64_t const* bitmap_l = reinterpret_cast<uint64_t const*>(l); \
-    uint64_t const* bitmap_r = reinterpret_cast<uint64_t const*>(r); \
-    size_t size = 0;                                                 \
-    for (size_t i = 0; i != size_in_64bit_words; ++i) {              \
-        uint64_t w = bitmap_l[i] OP bitmap_r[i];                     \
-        while (w != 0) {                                             \
-            uint64_t t = w & (~w + 1);                               \
-            int r = __builtin_ctzll(w);                              \
-            out[size++] = r + base;                                  \
-            w ^= t;                                                  \
-        }                                                            \
-        base += 64;                                                  \
-    }                                                                \
-    return size;
+static inline uint64_t load_word(uint8_t const* p) {
+    uint64_t w;
+    memcpy(&w, p, sizeof(w));
+    return w;
+}
 
-size_t and_bitmaps(uint8_t const* l, uint8_t const* r,
-                   size_t size_in_64bit_words, uint32_t base, uint32_t* out){
-    OPERATE_BITMAPS(&, l, r, size_in_64bit_words, base, out)}
+#if SLICED_AVX512
+#define OPERATE_BITMAPS(OP, VOP)                                              \
+    uint32_t* p = out;                                                        \
+    size_t i = 0;                                                             \
+    for (; i + 8 <= size_in_64bit_words; i += 8, base += 512) {               \
+        const __m512i v =                                                     \
+            VOP(_mm512_loadu_si512(l + 8 * i), _mm512_loadu_si512(r + 8 * i)); \
+        if (_mm512_test_epi64_mask(v, v) == 0) continue;                      \
+        alignas(64) uint64_t words[8];                                        \
+        _mm512_store_si512(words, v);                                         \
+        for (uint32_t k = 0; k != 8; ++k) {                                   \
+            if (words[k]) p = decode_word(words[k], base + 64 * k, p);        \
+        }                                                                     \
+    }                                                                         \
+    for (; i != size_in_64bit_words; ++i, base += 64) {                       \
+        const uint64_t w = load_word(l + 8 * i) OP load_word(r + 8 * i);      \
+        if (w) p = decode_word(w, base, p);                                   \
+    }                                                                         \
+    return size_t(p - out);
+#else
+#define OPERATE_BITMAPS(OP, VOP)                                         \
+    uint32_t* p = out;                                                   \
+    for (size_t i = 0; i != size_in_64bit_words; ++i, base += 64) {      \
+        const uint64_t w = load_word(l + 8 * i) OP load_word(r + 8 * i); \
+        p = decode_word(w, base, p);                                     \
+    }                                                                    \
+    return size_t(p - out);
+#endif
 
-size_t or_bitmaps(uint8_t const* l, uint8_t const* r,
-                  size_t size_in_64bit_words, uint32_t base, uint32_t* out) {
-    OPERATE_BITMAPS(|, l, r, size_in_64bit_words, base, out)
+inline size_t and_bitmaps(uint8_t const* l, uint8_t const* r,
+                          size_t size_in_64bit_words, uint32_t base,
+                          uint32_t* out) {
+    OPERATE_BITMAPS(&, _mm512_and_si512)
+}
+
+inline size_t or_bitmaps(uint8_t const* l, uint8_t const* r,
+                         size_t size_in_64bit_words, uint32_t base,
+                         uint32_t* out) {
+    OPERATE_BITMAPS(|, _mm512_or_si512)
 }
 
 inline bool bitmap_contains(uint64_t const* bitmap, uint64_t pos) {
@@ -44,7 +69,8 @@ inline bool bitmap_contains(uint64_t const* bitmap, uint64_t pos) {
     // return w & 1;
 
     uint64_t r;
-    uint64_t w = bitmap[pos >> 6];
+    uint64_t w = load_word(reinterpret_cast<uint8_t const*>(bitmap) +
+                           8 * (pos >> 6));
     __asm volatile(
         "bt %2,%1\n"
         "sbb %0,%0"
@@ -53,15 +79,56 @@ inline bool bitmap_contains(uint64_t const* bitmap, uint64_t pos) {
     return r;
 }
 
-size_t bytes_for(size_t bits) {
+inline size_t bytes_for(size_t bits) {
     return (bits + 8 - 1) / 8;
 }
 
-uint32_t num_chunks(uint64_t universe) {
+inline uint32_t num_chunks(uint64_t universe) {
     return (universe + constants::chunk_size) / constants::chunk_size;
 }
 
 enum type { empty = 0, sparse = 1, dense = 3, full = 2 };
+
+/*
+    The header of a sparse chunk is a list of pairs of bytes (id, cardinality-1),
+    one for each non-empty block, followed by the data of the blocks.
+    Move h to the first block whose id is >= id, and data to its data.
+*/
+static inline void seek_block(uint8_t const*& h, uint8_t const* end,
+                              uint8_t const*& data, uint32_t id) {
+    // near blocks first
+    for (uint32_t i = 0; i != 2; ++i) {
+        if (h == end or *h >= id) return;
+        const int c = *(h + 1) + 1;
+        data += BYTES_BY_CARDINALITY(c);
+        h += 2;
+    }
+#if SLICED_AVX512
+    const __m512i target = _mm512_set1_epi8(id);
+    while (end - h >= 64) {  // 32 blocks at a time
+        const __m512i v = _mm512_loadu_si512(h);
+        const uint64_t before =
+            _mm512_cmplt_epu8_mask(v, target) & 0x5555555555555555ULL;
+        const __m512i card = _mm512_srli_epi16(v, 8);  // cardinality - 1
+        const __m512i bytes = _mm512_mask_blend_epi16(
+            _mm512_cmpgt_epu16_mask(card, _mm512_set1_epi16(29)),
+            _mm512_add_epi16(card, _mm512_set1_epi16(1)),
+            _mm512_set1_epi16(32));
+        // the blocks to skip are a prefix, because the ids are sorted
+        const __m512i skipped = _mm512_maskz_mov_epi8(before, bytes);
+        data += _mm512_reduce_add_epi64(
+            _mm512_sad_epu8(skipped, _mm512_setzero_si512()));
+        const uint32_t k = _mm_popcnt_u64(before);
+        h += 2 * k;
+        if (k != 32) return;
+    }
+#endif
+    while (h != end and *h < id) {
+        const int c = *(h + 1) + 1;
+        data += BYTES_BY_CARDINALITY(c);
+        h += 2;
+    }
+}
 
 struct parameters {
     parameters()
@@ -74,7 +141,7 @@ struct parameters {
     uint32_t size;
 };
 
-bool pass(parameters const& params, uint32_t n, uint32_t universe) {
+inline bool pass(parameters const& params, uint32_t n, uint32_t universe) {
     if (params.density >= 0.0 and double(n) / universe > params.density)
         return true;
     if (n > params.size) return true;
@@ -87,7 +154,7 @@ struct query {
 };
 
 /* For a sorted list of size n whose universe is u. */
-uint64_t elias_fano_bitsize(uint64_t n, uint64_t u) {
+inline uint64_t elias_fano_bitsize(uint64_t n, uint64_t u) {
     return n *
            ((u > n ? (std::ceil(std::log2(static_cast<double>(u) / n))) : 0) +
             2);

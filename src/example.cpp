@@ -66,7 +66,7 @@ int main(int argc, char** argv) {
     uint32_t size = ss.size();
 
     // decode whole list to an output buffer
-    std::vector<uint32_t> out(size);
+    std::vector<uint32_t> out(size + constants::output_slack);
     ss.decode(out.data());
     // check written values
     uint32_t value = 0;

@@ -6,7 +6,7 @@ namespace sliced {
 
 struct enumerator {
     enumerator() {
-        m_buf.resize(constants::chunk_size);
+        m_buf.resize(constants::chunk_size + constants::output_slack);
     }
 
     void init(s_sequence const& s, uint32_t past_the_end) {

@@ -2,60 +2,42 @@
 
 #include "immintrin.h"
 #include "constants.hpp"
-#include "decode.hpp"
+#include "util.hpp"
+#include "s_sequence.hpp"
 
 namespace sliced {
 
 inline uint32_t decode_bitmap(uint64_t const* bitmap,
                               size_t size_in_64bit_words, uint32_t base,
                               uint32_t* out) {
-    uint32_t size = 0;
-    for (size_t i = 0; i != size_in_64bit_words; ++i) {
-        uint64_t w = bitmap[i];
-        while (w != 0) {
-            uint64_t t = w & (~w + 1);
-            int r = __builtin_ctzll(w);
-            out[size++] = r + base;
-            w ^= t;
+    uint8_t const* bytes = reinterpret_cast<uint8_t const*>(bitmap);
+    uint32_t* p = out;
+    size_t i = 0;
+#if SLICED_AVX512
+    for (; i + 8 <= size_in_64bit_words; i += 8, base += 512) {
+        const __m512i v = _mm512_loadu_si512(bytes + 8 * i);
+        if (_mm512_test_epi64_mask(v, v) == 0) continue;  // skip 512 zeros
+        for (uint32_t k = 0; k != 8; ++k) {
+            const uint64_t w = load_word(bytes + 8 * (i + k));
+            if (w) p = decode_word(w, base + 64 * k, p);
         }
-        base += 64;
     }
-    return size;
+#endif
+    for (; i != size_in_64bit_words; ++i, base += 64) {
+        const uint64_t w = load_word(bytes + 8 * i);
+        if (w) p = decode_word(w, base, p);
+    }
+    return uint32_t(p - out);
 }
 
-uint32_t decode_sparse_block(uint8_t const* begin, int cardinality,
-                             uint32_t base, uint32_t* out) {
-    __m128i in_vec;
-    __m256i converted;
-    __m256i base_vec = _mm256_set1_epi32(base);
-
-    in_vec = _mm_lddqu_si128((__m128i const*)(begin + 0));
-    converted = _mm256_cvtepu8_epi32(in_vec);
-    converted = _mm256_add_epi32(base_vec, converted);
-    _mm256_storeu_si256((__m256i*)(out + 0), converted);
-
-    // most likely
-    if (cardinality <= 8) return cardinality;
-
-    in_vec = _mm_lddqu_si128((__m128i const*)(begin + 8));
-    converted = _mm256_cvtepu8_epi32(in_vec);
-    converted = _mm256_add_epi32(base_vec, converted);
-    _mm256_storeu_si256((__m256i*)(out + 8), converted);
-
-    in_vec = _mm_lddqu_si128((__m128i const*)(begin + 16));
-    converted = _mm256_cvtepu8_epi32(in_vec);
-    converted = _mm256_add_epi32(base_vec, converted);
-    _mm256_storeu_si256((__m256i*)(out + 16), converted);
-
-    in_vec = _mm_lddqu_si128((__m128i const*)(begin + 24));
-    converted = _mm256_cvtepu8_epi32(in_vec);
-    converted = _mm256_add_epi32(base_vec, converted);
-    _mm256_storeu_si256((__m256i*)(out + 24), converted);
-
+inline uint32_t decode_sparse_block(uint8_t const* begin, int cardinality,
+                                    uint32_t base, uint32_t* out) {
+    decode_bytes(_mm256_loadu_si256((__m256i const*)begin), cardinality, base,
+                 out);
     return cardinality;
 }
 
-uint32_t decode_sparse_chunk(uint8_t const* begin, int blocks, uint32_t base,
+inline uint32_t decode_sparse_chunk(uint8_t const* begin, int blocks, uint32_t base,
                              uint32_t* out) {
     assert(blocks >= 1 and blocks <= 256);
     uint8_t const* data = begin + blocks * 2;
@@ -88,7 +70,7 @@ inline uint32_t decode_full_chunk(uint32_t base, uint32_t* out) {
     return constants::chunk_size;
 }
 
-size_t decode_chunk(s_sequence::iterator const& it, uint32_t* out) {
+inline size_t decode_chunk(s_sequence::iterator const& it, uint32_t* out) {
     uint32_t base = it.id() << 16;
     switch (it.type()) {
         case type::sparse:
@@ -105,7 +87,7 @@ size_t decode_chunk(s_sequence::iterator const& it, uint32_t* out) {
     }
 }
 
-size_t s_sequence::decode(uint32_t* out) const {
+inline size_t s_sequence::decode(uint32_t* out) const {
     auto it = begin();
     uint32_t* in = out;
     for (uint32_t i = 0; i != chunks; ++i) {

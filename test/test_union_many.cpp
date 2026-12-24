@@ -72,7 +72,7 @@ void test(char const* binary_filename, std::vector<query_type> const& queries) {
     index.mmap(binary_filename);
 
     uint64_t universe = index.universe();
-    std::vector<uint32_t> out(universe);
+    std::vector<uint32_t> out(universe + constants::output_slack);
     bool good = true;
 
     std::vector<s_sequence> sequences;

@@ -12,7 +12,7 @@ void decode(char const* binary_filename) {
     s_index index;
     index.mmap(binary_filename);
 
-    std::vector<uint32_t> out(index.universe());
+    std::vector<uint32_t> out(index.universe() + constants::output_slack);
     uint64_t integers = 0;
     essentials::timer_type t;
     t.start();

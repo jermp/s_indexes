@@ -41,7 +41,7 @@ void test(char const* binary_filename, parameters const& params) {
     size_t size_in_64bit_words =
         num_chunks(universe) * constants::chunk_size / 64;
     std::vector<uint64_t> bitmap(size_in_64bit_words, 0);
-    std::vector<uint32_t> out(index.universe());
+    std::vector<uint32_t> out(index.universe() + constants::output_slack);
     size_t k = 0;
     bool good = true;
 

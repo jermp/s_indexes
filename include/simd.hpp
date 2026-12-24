@@ -1,0 +1,180 @@
+#pragma once
+
+#include <cstdint>
+#include <cstring>
+#include "immintrin.h"
+
+/*
+    Small kernels shared by decoding, intersection and union.
+
+    With AVX-512 (VBMI, VBMI2, BW, VL) they are branch-free; otherwise they
+    fall back to scalar code with the same results.
+
+    NOTE: the kernels that write integers may write up to 64 values past the
+    last valid one, so output buffers need 64 spare entries.
+*/
+
+namespace sliced {
+
+#if defined(__AVX512VBMI2__) && defined(__AVX512VBMI__) && \
+    defined(__AVX512BW__) && defined(__AVX512VL__)
+#define SLICED_AVX512 1
+#else
+#define SLICED_AVX512 0
+#endif
+
+#if SLICED_AVX512
+
+namespace simd {
+alignas(64) static const uint8_t iota[64] = {
+    0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15,
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63};
+}
+
+/* Write base + i for each bit i set in w. Returns the new output pointer. */
+static inline uint32_t* decode_word(uint64_t w, uint32_t base, uint32_t* out) {
+    const __m512i positions = _mm512_maskz_compress_epi8(
+        w, _mm512_load_si512((__m512i const*)simd::iota));
+    const __m512i b = _mm512_set1_epi32(base);
+    const uint32_t n = _mm_popcnt_u64(w);
+    _mm512_storeu_si512(
+        out, _mm512_add_epi32(
+                 b, _mm512_cvtepu8_epi32(_mm512_castsi512_si128(positions))));
+    if (n > 16) {
+        _mm512_storeu_si512(
+            out + 16,
+            _mm512_add_epi32(b, _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32(
+                                    positions, 1))));
+        if (n > 32) {
+            _mm512_storeu_si512(
+                out + 32,
+                _mm512_add_epi32(b,
+                                 _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32(
+                                     positions, 2))));
+            _mm512_storeu_si512(
+                out + 48,
+                _mm512_add_epi32(b,
+                                 _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32(
+                                     positions, 3))));
+        }
+    }
+    return out + n;
+}
+
+/* Write base + v for the first n (<= 32) bytes v of values. */
+static inline uint32_t* decode_bytes(__m256i values, uint32_t n, uint32_t base,
+                                     uint32_t* out) {
+    const __m512i b = _mm512_set1_epi32(base);
+    _mm512_storeu_si512(
+        out, _mm512_add_epi32(
+                 b, _mm512_cvtepu8_epi32(_mm256_castsi256_si128(values))));
+    if (n > 16) {
+        _mm512_storeu_si512(
+            out + 16,
+            _mm512_add_epi32(
+                b, _mm512_cvtepu8_epi32(_mm256_extracti128_si256(values, 1))));
+    }
+    return out + n;
+}
+
+/* Which of the first n (<= 32) bytes of values are set in the 256-bit bitmap?
+ */
+static inline uint32_t members(__m256i bitmap, __m256i values, uint32_t n) {
+    const __m256i byte = _mm256_and_si256(_mm256_srli_epi16(values, 3),
+                                          _mm256_set1_epi8(31));
+    const __m256i bit = _mm256_shuffle_epi8(
+        _mm256_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64,
+                         -128, 1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32,
+                         64, -128),
+        _mm256_and_si256(values, _mm256_set1_epi8(7)));
+    const uint32_t m =
+        _mm256_test_epi8_mask(_mm256_permutexvar_epi8(byte, bitmap), bit);
+    return _bzhi_u32(m, n);
+}
+
+/* Keep the bytes of values selected by mask, packed at the front. */
+static inline __m256i pack_bytes(uint32_t mask, __m256i values) {
+    return _mm256_maskz_compress_epi8(mask, values);
+}
+
+#else
+
+static inline uint32_t* decode_word(uint64_t w, uint32_t base, uint32_t* out) {
+    while (w != 0) {
+        *out++ = __builtin_ctzll(w) + base;
+        w &= w - 1;
+    }
+    return out;
+}
+
+static inline uint32_t* decode_bytes(__m256i values, uint32_t n, uint32_t base,
+                                     uint32_t* out) {
+    const __m256i b = _mm256_set1_epi32(base);
+    alignas(32) uint8_t v[32 + 16];
+    _mm256_store_si256((__m256i*)v, values);
+    for (uint32_t i = 0; i < n; i += 8) {
+        _mm256_storeu_si256(
+            (__m256i*)(out + i),
+            _mm256_add_epi32(b, _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                                    (__m128i const*)(v + i)))));
+    }
+    return out + n;
+}
+
+static inline uint32_t members(__m256i bitmap, __m256i values, uint32_t n) {
+    alignas(32) uint64_t words[4];
+    alignas(32) uint8_t v[32];
+    _mm256_store_si256((__m256i*)words, bitmap);
+    _mm256_store_si256((__m256i*)v, values);
+    uint32_t m = 0;
+    for (uint32_t i = 0; i != n; ++i) {
+        m |= uint32_t(words[v[i] >> 6] >> (v[i] & 63) & 1) << i;
+    }
+    return m;
+}
+
+static inline __m256i pack_bytes(uint32_t mask, __m256i values) {
+    alignas(32) uint8_t v[32], out[32] = {};
+    _mm256_store_si256((__m256i*)v, values);
+    uint32_t k = 0;
+    for (; mask != 0; mask &= mask - 1) out[k++] = v[__builtin_ctz(mask)];
+    return _mm256_load_si256((__m256i const*)out);
+}
+
+#endif
+
+/*
+    Given two sorted lists of bytes, l and r, with at most 32 bytes each,
+    which bytes of r are also in l? (One bit for each byte of r.)
+*/
+static inline uint32_t common_bytes(uint8_t const* l, int card_l,
+                                    uint8_t const* r, int card_r) {
+    static const int mode =
+        _SIDD_UBYTE_OPS | _SIDD_CMP_EQUAL_ANY | _SIDD_BIT_MASK;
+    const __m128i l0 = _mm_lddqu_si128((__m128i const*)l);
+    const __m128i r0 = _mm_lddqu_si128((__m128i const*)r);
+    const int cl0 = card_l < 16 ? card_l : 16, cr0 = card_r < 16 ? card_r : 16;
+    uint32_t m = _mm_cvtsi128_si32(_mm_cmpestrm(l0, cl0, r0, cr0, mode));
+    if (__builtin_expect(card_l > 16 or card_r > 16, 0)) {
+        const __m128i l1 = _mm_lddqu_si128((__m128i const*)(l + 16));
+        const __m128i r1 = _mm_lddqu_si128((__m128i const*)(r + 16));
+        if (card_l > 16) {
+            m |= _mm_cvtsi128_si32(
+                _mm_cmpestrm(l1, card_l - 16, r0, cr0, mode));
+        }
+        if (card_r > 16) {
+            uint32_t h = _mm_cvtsi128_si32(
+                _mm_cmpestrm(l0, cl0, r1, card_r - 16, mode));
+            if (card_l > 16) {
+                h |= _mm_cvtsi128_si32(
+                    _mm_cmpestrm(l1, card_l - 16, r1, card_r - 16, mode));
+            }
+            m |= h << 16;
+        }
+    }
+    return m;
+}
+
+}  // namespace sliced

@@ -1,10 +1,13 @@
 #pragma once
 
+#include "util.hpp"
+#include "s_sequence.hpp"
+
 // #include "immintrin.h"
 
 namespace sliced {
 
-bool sparse_block_contains(uint8_t const* begin, int cardinality,
+inline bool sparse_block_contains(uint8_t const* begin, int cardinality,
                            uint32_t value) {
     // scalar code as fast as SIMD approach
     for (int i = 0; i != cardinality; ++i) {
@@ -20,41 +23,21 @@ bool sparse_block_contains(uint8_t const* begin, int cardinality,
     // return _mm256_testz_si256(res, _mm256_setzero_si256());
 }
 
-bool contains_sparse_chunk(uint8_t const* begin, int blocks, uint32_t value) {
+inline bool contains_sparse_chunk(uint8_t const* begin, int blocks,
+                                  uint32_t value) {
     assert(blocks >= 1 and blocks <= 256);
     uint8_t const* data = begin + blocks * 2;
     uint8_t const* end = data;
-    uint32_t block_id = value >> 8;
-
-    while (begin != end) {
-        uint8_t id = *begin;
-        if (id > block_id) return false;
-        int c = *(begin + 1) + 1;
-        int bytes = 32;
-        int type = type::dense;
-        if (LIKELY(c < 31)) {
-            bytes = c;
-            type = type::sparse;
-        }
-        if (id == block_id) {
-            uint32_t base = id * 256;
-            assert(value >= base);
-            value -= base;
-            if (type == type::sparse) {
-                return sparse_block_contains(data, c, value);
-            } else {
-                return bitmap_contains(reinterpret_cast<uint64_t const*>(data),
-                                       value);
-            }
-        }
-        data += bytes;
-        begin += 2;
-    }
-
-    return false;
+    const uint32_t block_id = value >> 8;
+    seek_block(begin, end, data, block_id);
+    if (begin == end or *begin != block_id) return false;
+    const int c = *(begin + 1) + 1;
+    value &= 255;
+    if (LIKELY(c < 31)) return sparse_block_contains(data, c, value);
+    return bitmap_contains(reinterpret_cast<uint64_t const*>(data), value);
 }
 
-bool s_sequence::contains(uint32_t value) const {
+inline bool s_sequence::contains(uint32_t value) const {
     auto it = begin();
     uint32_t chunk_id = value >> 16;
     it.skip_to_value(chunk_id);
