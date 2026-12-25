@@ -61,7 +61,12 @@ static inline void set_positions(uint16_t const* begin, uint16_t const* end,
     So the lists of all the blocks are first written one after the other as
     positions of 16 bits, and the bits are set with one loop. The blocks
     that are bitmaps are or-ed at the end.
+
+    If skip_full is true, a list is skipped when its 256 bits are already
+    set in the bitmap. Checking costs some time per block: it pays off only
+    if the bitmap has many such blocks (see full_blocks).
 */
+template <bool skip_full>
 static inline void or_sparse_chunk(uint8_t const* h, uint32_t blocks,
                                    uint64_t* bitmap) {
     // a sparse chunk has less than 2^16 values; 32 are written at a time
@@ -76,6 +81,13 @@ static inline void or_sparse_chunk(uint8_t const* h, uint32_t blocks,
         const uint32_t id = *h;
         const uint32_t c = *(h + 1) + 1;
         const bool is_list = c < 31;
+        bool write = is_list;
+        if (skip_full) {
+            const __m256i block = _mm256_loadu_si256(
+                (__m256i const*)(bitmap +
+                                 id * constants::block_size_in_64bit_words));
+            write &= !_mm256_testc_si256(block, _mm256_set1_epi8(-1));
+        }
         _mm512_storeu_si512(
             p, _mm512_or_si512(_mm512_cvtepu8_epi16(_mm256_loadu_si256(
                                    (__m256i const*)data)),
@@ -83,7 +95,7 @@ static inline void or_sparse_chunk(uint8_t const* h, uint32_t blocks,
         dense[num_dense] = data;
         dense_id[num_dense] = id;
         num_dense += !is_list;
-        p += is_list ? c : 0;
+        p += write ? c : 0;
         data += is_list ? c : 32;
     }
     set_positions(positions, p, bitmap);
@@ -95,6 +107,24 @@ static inline void or_sparse_chunk(uint8_t const* h, uint32_t blocks,
             _mm256_or_si256(_mm256_loadu_si256(block),
                             _mm256_loadu_si256((__m256i const*)dense[i])));
     }
+}
+
+static inline void or_sparse_chunk(uint8_t const* h, uint32_t blocks,
+                                   uint64_t* bitmap) {
+    or_sparse_chunk<false>(h, blocks, bitmap);
+}
+
+/* The number of blocks of a bitmap of 2^16 bits that have all the bits set. */
+static inline uint32_t full_blocks(uint64_t const* bitmap) {
+    const __m512i ones = _mm512_set1_epi8(-1);
+    uint32_t full = 0;
+    for (uint32_t i = 0; i != constants::chunk_size_in_64bit_words; i += 8) {
+        // two blocks
+        const uint32_t m =
+            _mm512_cmpeq_epi64_mask(_mm512_loadu_si512(bitmap + i), ones);
+        full += ((m & 0x0F) == 0x0F) + ((m & 0xF0) == 0xF0);
+    }
+    return full;
 }
 
 #endif

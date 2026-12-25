@@ -80,9 +80,31 @@ static inline void or_dense_chunk(uint8_t const* from, uint64_t* bitmap) {
     }
 }
 
-/* or-s the sparse chunks of c[0..n) into a bitmap of 2^16 bits */
+/* with this many full blocks out of 256, the lists in a full block are
+   skipped */
+static const uint32_t min_full_blocks_to_skip = 64;
+
+/*
+    or-s the sparse chunks of c[0..n) into a bitmap of 2^16 bits.
+
+    If dense is true, some dense chunks are already in the bitmap, and they
+    can have long runs of ones: if enough blocks are full, the lists that
+    fall in a full block are skipped.
+*/
 static inline void or_sparse(or_chunk_ref const* c, uint32_t n,
-                             uint64_t* bitmap) {
+                             uint64_t* bitmap, bool dense) {
+#if SLICED_AVX512
+    if (dense and full_blocks(bitmap) >= min_full_blocks_to_skip) {
+        for (uint32_t i = 0; i != n; ++i) {
+            if (c[i].blocks != 0) {
+                or_sparse_chunk<true>(c[i].data, c[i].blocks, bitmap);
+            }
+        }
+        return;
+    }
+#else
+    (void)dense;
+#endif
     for (uint32_t i = 0; i != n; ++i) {
         if (c[i].blocks != 0) or_sparse_chunk(c[i].data, c[i].blocks, bitmap);
     }
@@ -107,7 +129,7 @@ static inline size_t or_chunks(or_chunk_ref const* c, uint32_t n, uint32_t base,
                 or_dense_chunk(c[i].data, s.whole);
             }
         }
-        or_sparse(c, n, s.whole);
+        or_sparse(c, n, s.whole, true);
         return decode_bitmap(s.whole, constants::chunk_size_in_64bit_words,
                              base, out, true);
     }
@@ -119,7 +141,7 @@ static inline size_t or_chunks(or_chunk_ref const* c, uint32_t n, uint32_t base,
         for (uint32_t i = 0; i != n; ++i) blocks += c[i].blocks;
         if (blocks >= or_through_bitmap) {
             memset(s.whole, 0, constants::chunk_size / 8);
-            or_sparse(c, n, s.whole);
+            or_sparse(c, n, s.whole, false);
             return decode_bitmap(s.whole, constants::chunk_size_in_64bit_words,
                                  base, out, true);
         }

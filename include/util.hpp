@@ -325,15 +325,8 @@ static inline uint32_t common_blocks(block_table const& t, uint8_t const* h,
     to the blocks of the chunk; without it, each block is found by scanning
     the headers, 32 at a time.
 */
-#ifndef SLICED_TABLE_RATIO
-#define SLICED_TABLE_RATIO 12
-#endif
-#ifndef SLICED_TABLE_MIN
-#define SLICED_TABLE_MIN 2
-#endif
 static inline bool use_block_table(uint32_t blocks, uint32_t lookups) {
-    return lookups >= SLICED_TABLE_MIN and
-           blocks < SLICED_TABLE_RATIO * lookups;
+    return lookups >= 2 and blocks < 12 * lookups;
 }
 
 #endif
