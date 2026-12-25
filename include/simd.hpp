@@ -260,6 +260,35 @@ static inline uint32_t common_bytes(uint8_t const* l, int card_l,
                                     uint8_t const* r, int card_r) {
     static const int mode =
         _SIDD_UBYTE_OPS | _SIDD_CMP_EQUAL_ANY | _SIDD_BIT_MASK;
+#if SLICED_AVX512
+    /*
+        pcmpistrm is twice as fast as pcmpestrm, but takes a byte equal to 0
+        as the end of a list. Only the first value of a list can be 0: if
+        neither list has it, l is cut with zeros and the bytes after the end
+        of r are ignored at the end.
+    */
+    if (__builtin_expect(*l != 0 and *r != 0, 1)) {
+        const __m128i l0 = _mm_maskz_loadu_epi8(_bzhi_u32(0xFFFF, card_l), l);
+        const __m128i r0 = _mm_loadu_si128((__m128i const*)r);
+        uint32_t m = _mm_cvtsi128_si32(_mm_cmpistrm(l0, r0, mode));
+        if (__builtin_expect(card_l > 16 or card_r > 16, 0)) {
+            const __m128i l1 = _mm_maskz_loadu_epi8(
+                card_l > 16 ? _bzhi_u32(0xFFFF, card_l - 16) : 0, l + 16);
+            if (card_l > 16) {
+                m |= _mm_cvtsi128_si32(_mm_cmpistrm(l1, r0, mode));
+            }
+            if (card_r > 16) {
+                const __m128i r1 = _mm_loadu_si128((__m128i const*)(r + 16));
+                uint32_t h = _mm_cvtsi128_si32(_mm_cmpistrm(l0, r1, mode));
+                if (card_l > 16) {
+                    h |= _mm_cvtsi128_si32(_mm_cmpistrm(l1, r1, mode));
+                }
+                m |= h << 16;
+            }
+        }
+        return _bzhi_u32(m, card_r);
+    }
+#endif
     const __m128i l0 = _mm_lddqu_si128((__m128i const*)l);
     const __m128i r0 = _mm_lddqu_si128((__m128i const*)r);
     const int cl0 = card_l < 16 ? card_l : 16, cr0 = card_r < 16 ? card_r : 16;

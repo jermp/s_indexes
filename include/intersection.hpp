@@ -152,27 +152,37 @@ inline size_t ss_intersect_chunk(uint8_t const* l, uint8_t const* r,
     uint32_t* tmp = out;
 
 #if SLICED_AVX512
-    if (uint32_t(blocks_l) >= min_blocks_to_index and
-        uint32_t(blocks_r) >= min_blocks_to_index) {
-        chunk_index_pair& x = get_chunk_indexes();
-        x.l.build(l, blocks_l);
-        x.r.build(r, blocks_r);
-        for (uint32_t w = 0; w != 4; ++w) {
-            const uint64_t pl = x.l.present[w], pr = x.r.present[w];
-            for (uint64_t common = pl & pr; common != 0;
-                 common &= common - 1) {
-                const uint32_t bit = __builtin_ctzll(common);
-                const uint32_t il =
-                    x.l.before[w] + _mm_popcnt_u64(_bzhi_u64(pl, bit));
-                const uint32_t ir =
-                    x.r.before[w] + _mm_popcnt_u64(_bzhi_u64(pr, bit));
-                tmp += intersect_blocks(x.l.data + x.l.offset[il],
-                                        l[2 * il + 1] + 1,
-                                        x.r.data + x.r.offset[ir],
-                                        r[2 * ir + 1] + 1,
-                                        base + (64 * w + bit) * 256, tmp);
+    // a table for the chunk with more blocks; the other one is scanned
+    if (blocks_l > blocks_r) {
+        std::swap(l, r);
+        std::swap(blocks_l, blocks_r);
+    }
+    if (use_block_table(blocks_r, blocks_l)) {
+        block_tables& x = get_block_tables();
+        x.table.build(r, blocks_r);
+        uint8_t const* data = l + 2 * blocks_l;
+        const uint32_t n = common_blocks(x.table, l, blocks_l, x.candidates);
+        for (uint32_t i = 0; i != n; ++i) {
+            const block_candidate c = x.candidates[i];
+            const uint32_t b = base + c.id * 256;
+            uint8_t const* data_l = data + c.offset;
+            if (LIKELY(c.exact(data_l))) {
+                const uint32_t k = _mm_popcnt_u32(c.mask);
+                decode_bytes(
+                    pack_bytes(c.mask,
+                               _mm256_loadu_si256((__m256i const*)data_l)),
+                    k, b, tmp);
+                tmp += k;
+            } else {
+                const uint32_t e = x.table.entry[c.id];
+                if (e == 0) continue;  // r does not have the block
+                tmp += intersect_blocks(
+                    data_l, c.cardinality(),
+                    x.table.data + block_table::offset(e),
+                    block_table::cardinality(e), b, tmp);
             }
         }
+        x.table.clear(r, blocks_r);
         return size_t(tmp - out);
     }
 #endif

@@ -133,82 +133,172 @@ static inline void seek_block(uint8_t const*& h, uint8_t const* end,
 #if SLICED_AVX512
 
 /*
-    An index of the blocks of a sparse chunk: which blocks the chunk has and,
-    for its i-th block, where the data of the block begins. With it, the
-    blocks that two chunks have in common are found with a bitwise and, and
-    each of them is reached without scanning the headers.
-*/
-struct chunk_index {
-    uint64_t present[4];  // one bit per block id
-    uint32_t before[4];   // number of blocks before each word of present
-    uint8_t const* headers;
-    uint8_t const* data;
-    alignas(64) uint16_t offset[256];  // of the data of the i-th block
+    What is needed to know of a block, given its cardinality n minus 1.
 
-    inline void build(uint8_t const* h, uint32_t blocks) {
-        headers = h;
-        data = h + 2 * blocks;
-        const __m512i zero = _mm512_setzero_si512();
-        __m256i p = _mm256_setzero_si256();
-        uint32_t o = 0;
-        for (uint32_t i = 0; i < blocks; i += 32) {
-            const uint32_t n = blocks - i < 32 ? blocks - i : 32;
-            const __m512i v = _mm512_maskz_loadu_epi8(
-                _bzhi_u64(~uint64_t(0), 2 * n), h + 2 * i);
-            // the bytes taken by each block
-            const __m512i card = _mm512_srli_epi16(v, 8);  // cardinality - 1
-            const __m512i bytes = _mm512_maskz_mov_epi16(
-                _bzhi_u32(~uint32_t(0), n),
-                _mm512_mask_blend_epi16(
-                    _mm512_cmpgt_epu16_mask(card, _mm512_set1_epi16(29)),
-                    _mm512_add_epi16(card, _mm512_set1_epi16(1)),
-                    _mm512_set1_epi16(32)));
-            // prefix sums: inside each group of 4 blocks, then across groups
-            __m512i sum = bytes;
-            sum = _mm512_add_epi16(sum, _mm512_slli_epi64(sum, 16));
-            sum = _mm512_add_epi16(sum, _mm512_slli_epi64(sum, 32));
-            const __m512i total = _mm512_srli_epi64(sum, 48);
-            __m512i groups = total;
-            groups = _mm512_add_epi64(groups,
-                                      _mm512_alignr_epi64(groups, zero, 7));
-            groups = _mm512_add_epi64(groups,
-                                      _mm512_alignr_epi64(groups, zero, 6));
-            groups = _mm512_add_epi64(groups,
-                                      _mm512_alignr_epi64(groups, zero, 4));
-            const __m512i carry = _mm512_shuffle_epi8(
-                _mm512_sub_epi64(groups, total),
-                _mm512_set4_epi32(0x09080908, 0x09080908, 0x01000100,
-                                  0x01000100));
-            // sum - bytes: the blocks before, in this group of 4
-            _mm512_storeu_si512(
-                offset + i,
-                _mm512_add_epi16(_mm512_add_epi16(_mm512_sub_epi16(sum, bytes),
-                                                  carry),
-                                 _mm512_set1_epi16(o)));
-            o += _mm_cvtsi128_si32(_mm512_castsi512_si128(
-                _mm512_alignr_epi64(groups, groups, 7)));
-            p = _mm256_or_si256(
-                p, bitmap_of_bytes(_mm512_cvtepi16_epi8(v), n));
-        }
-        _mm256_storeu_si256((__m256i*)present, p);
-        before[0] = 0;
-        for (uint32_t w = 1; w != 4; ++w) {
-            before[w] = before[w - 1] + _mm_popcnt_u64(present[w - 1]);
+    list: if n <= 16, a mask with n bits set; otherwise min(n, 32), which is
+    enough to tell a list (n < 31) from a bitmap, with the bit to_check set.
+    bytes: the size of the data of the block; bytes_hi: the same, times 2^16.
+*/
+struct block_info {
+    static const uint32_t to_check = uint32_t(1) << 31;
+    uint32_t list[256];
+    uint32_t bytes[256];
+    uint32_t bytes_hi[256];
+    constexpr block_info()
+        : list()
+        , bytes()
+        , bytes_hi() {
+        for (uint32_t c = 0; c != 256; ++c) {
+            const uint32_t n = c + 1;
+            list[c] = n <= 16 ? (uint32_t(1) << n) - 1
+                              : ((n < 32 ? n : 32) | to_check);
+            bytes[c] = n < 31 ? n : 32;
+            bytes_hi[c] = bytes[c] << 16;
         }
     }
 };
+static constexpr block_info block_infos{};
 
-struct chunk_index_pair {
-    chunk_index l, r;
+/*
+    Where the blocks of a sparse chunk are, by block id. The entry of a
+    block is block_info::list of the block, plus the offset of its data
+    times 2^16; the entry of a block that the chunk does not have is 0.
+*/
+struct block_table {
+    alignas(64) uint32_t entry[256];
+    uint8_t const* data;
+
+    /* All the entries must be 0: call clear when done with the chunk. */
+    inline void build(uint8_t const* h, uint32_t blocks) {
+        data = h + 2 * blocks;
+        uint32_t offset = 0;  // times 2^16
+        for (uint8_t const* end = data; h != end; h += 2) {
+            const uint32_t c = *(h + 1);
+            entry[*h] = block_infos.list[c] + offset;
+            offset += block_infos.bytes_hi[c];
+        }
+    }
+
+    inline void clear(uint8_t const* h, uint32_t blocks) {
+        if (blocks > 48) {
+            memset(entry, 0, sizeof(entry));
+        } else {
+            for (uint8_t const* end = h + 2 * blocks; h != end; h += 2) {
+                entry[*h] = 0;
+            }
+        }
+    }
+
+    static inline uint32_t offset(uint32_t e) {
+        return (e >> 16) & 0x7FFF;
+    }
+    /* at most 32: enough to tell a list (less than 31) from a bitmap */
+    static inline uint32_t cardinality(uint32_t e) {
+        return e & block_info::to_check ? e & 0xFFFF
+                                        : uint32_t(_mm_popcnt_u32(e & 0xFFFF));
+    }
 };
 
-static inline chunk_index_pair& get_chunk_indexes() {
-    static thread_local chunk_index_pair p;
-    return p;
+/*
+    A block of a sparse chunk that another sparse chunk also has, and whose
+    intersection with the block of the other chunk can be non-empty: its
+    header (id and cardinality minus 1), the offset of its data and a mask.
+
+    If the mask is less than block_info::to_check, the two blocks are lists
+    of at most 16 values, and the mask has one bit for each value of this
+    block that is also in the other one, where the values 0 and 1 count as
+    the same value: the mask is exact if the first value of this block is
+    larger than 1. Otherwise nothing is known yet, not even that the other
+    chunk has the block.
+*/
+struct block_candidate {
+    uint32_t mask;
+    uint8_t id, card;  // cardinality minus 1
+    uint16_t offset;
+
+    inline uint32_t cardinality() const {
+        return uint32_t(card) + 1;
+    }
+    /* is mask exactly the values in common, given the data of the block? */
+    inline bool exact(uint8_t const* block) const {
+        return mask < block_info::to_check and *block > 1;
+    }
+};
+
+struct block_tables {
+    block_table table;
+    block_candidate candidates[256 + 1];
+};
+
+static inline block_tables& get_block_tables() {
+    static thread_local block_tables t = {};
+    return t;
 }
 
-/* chunks with fewer blocks are scanned instead */
-static const uint32_t min_blocks_to_index = 4;
+/*
+    Finds the candidates among the blocks of a sparse chunk, given by its
+    headers, against another sparse chunk, given by its table. Returns the
+    number of candidates written.
+
+    Most blocks that the two chunks have in common have no value in common.
+    They are discarded here with one comparison of 16 by 16 bytes, without
+    branches, so that the expensive work is left for the blocks that
+    survive.
+
+    The comparison (pcmpistrm) takes a byte equal to 0 as the end of a list,
+    and 0 is a possible value. So the value 0 is replaced by 1 in both
+    lists: no common value is lost, and a common value that is not one is
+    found only when a list has 0 and the other has 1.
+*/
+static inline uint32_t common_blocks(block_table const& t, uint8_t const* h,
+                                     uint32_t blocks, block_candidate* out) {
+    static const int mode =
+        _SIDD_UBYTE_OPS | _SIDD_CMP_EQUAL_ANY | _SIDD_BIT_MASK;
+    const __m128i ones = _mm_set1_epi8(1);
+    uint8_t const* const end = h + 2 * blocks;
+    uint8_t const* data = end;
+    uint8_t const* const base = t.data;
+    uint32_t n = 0;
+    for (; h != end; h += 2) {
+        const uint32_t c = *(h + 1);
+        const uint32_t info = block_infos.list[c];
+        const uint32_t e = t.entry[*h];  // 0: an empty list at offset 0
+        const __m128i set = _mm_maskz_max_epu8(
+            __mmask16(e),
+            _mm_loadu_si128(
+                (__m128i const*)(base + block_table::offset(e))),
+            ones);
+        const __m128i values =
+            _mm_max_epu8(_mm_loadu_si128((__m128i const*)data), ones);
+        const uint32_t m =
+            _mm_cvtsi128_si32(_mm_cmpistrm(set, values, mode)) & info;
+        // bit 31: one of the two blocks has more than 16 values
+        const uint32_t mask = m | ((info | e) & block_info::to_check);
+        // one record of 8 bytes: with separate arrays the loop is twice
+        // as slow
+        out[n] = {mask, *h, uint8_t(c), uint16_t(data - end)};
+        n += mask != 0;
+        data += block_infos.bytes[c];
+    }
+    return n;
+}
+
+/*
+    When is a block_table worth building for a chunk with `blocks` blocks,
+    to look up `lookups` blocks in it? Building takes a time proportional
+    to the blocks of the chunk; without it, each block is found by scanning
+    the headers, 32 at a time.
+*/
+#ifndef SLICED_TABLE_RATIO
+#define SLICED_TABLE_RATIO 12
+#endif
+#ifndef SLICED_TABLE_MIN
+#define SLICED_TABLE_MIN 2
+#endif
+static inline bool use_block_table(uint32_t blocks, uint32_t lookups) {
+    return lookups >= SLICED_TABLE_MIN and
+           blocks < SLICED_TABLE_RATIO * lookups;
+}
 
 #endif
 

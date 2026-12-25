@@ -142,33 +142,41 @@ static inline void start_sparse_sparse(and_state& s, chunk_ref const& a,
     uint32_t alive = 0;
 
 #if SLICED_AVX512
-    if (a.blocks >= min_blocks_to_index and b.blocks >= min_blocks_to_index) {
-        chunk_index_pair& x = get_chunk_indexes();
-        x.l.build(a.data, a.blocks);
-        x.r.build(b.data, b.blocks);
-        for (uint32_t w = 0; w != 4; ++w) {
-            const uint64_t pl = x.l.present[w], pr = x.r.present[w];
-            for (uint64_t common = pl & pr; common != 0;
-                 common &= common - 1) {
-                const uint32_t bit = __builtin_ctzll(common);
-                const uint32_t id = 64 * w + bit;
-                const uint32_t il =
-                    x.l.before[w] + _mm_popcnt_u64(_bzhi_u64(pl, bit));
-                const uint32_t ir =
-                    x.r.before[w] + _mm_popcnt_u64(_bzhi_u64(pr, bit));
-                const uint32_t r = and_blocks(
-                    x.l.data + x.l.offset[il],
-                    block_type(a.data[2 * il + 1] + 1),
-                    x.r.data + x.r.offset[ir],
-                    block_type(b.data[2 * ir + 1] + 1), s.scratch[id]);
-                // no branch on r: generation g - 1 is never a live one
-                live[alive] = id;
-                alive += r != 0;
-                s.gen[id] = g - (r == 0);
-                s.cnt[id] = r;
-                s.ptr[id] = s.scratch[id];
+    if (use_block_table(b.blocks, a.blocks)) {
+        // b has more blocks: a table for it, and a is scanned
+        block_tables& x = get_block_tables();
+        x.table.build(b.data, b.blocks);
+        uint8_t const* data = a.data + 2 * a.blocks;
+        const uint32_t n =
+            common_blocks(x.table, a.data, a.blocks, x.candidates);
+        for (uint32_t i = 0; i != n; ++i) {
+            const block_candidate c = x.candidates[i];
+            const uint32_t id = c.id;
+            uint8_t const* data_a = data + c.offset;
+            uint32_t r;
+            if (LIKELY(c.exact(data_a))) {
+                _mm256_store_si256(
+                    (__m256i*)s.scratch[id],
+                    pack_bytes(c.mask,
+                               _mm256_loadu_si256((__m256i const*)data_a)));
+                r = _mm_popcnt_u32(c.mask);
+            } else {
+                const uint32_t e = x.table.entry[id];
+                r = e == 0 ? 0  // b does not have the block
+                           : and_blocks(
+                                 data_a, block_type(c.cardinality()),
+                                 x.table.data + block_table::offset(e),
+                                 block_type(block_table::cardinality(e)),
+                                 s.scratch[id]);
             }
+            // no branch on r: generation g - 1 is never a live one
+            live[alive] = id;
+            alive += r != 0;
+            s.gen[id] = g - (r == 0);
+            s.cnt[id] = r;
+            s.ptr[id] = s.scratch[id];
         }
+        x.table.clear(b.data, b.blocks);
         s.alive = alive;
         return;
     }
@@ -287,17 +295,7 @@ static inline void apply(and_state& s, chunk_ref const& c) {
         uint8_t const* h = c.data;
         uint8_t const* data = h + 2 * c.blocks;
         uint8_t const* end = data;
-        if (alive <= c.blocks) {
-            // few live blocks: look for each of them in the chunk
-            for (uint32_t i = 0; i != alive; ++i) {
-                const uint32_t id = live[i];
-                seek_block(h, end, data, id);
-                if (h == end) break;
-                if (*h == id) {
-                    KEEP_IF_NOT_EMPTY(data, block_type(*(h + 1) + 1))
-                }
-            }
-        } else {
+        if (alive > c.blocks) {
             // few blocks in the chunk: check if each of them is live
             const uint32_t last = live[alive - 1];
             for (; h != end; h += 2) {
@@ -307,6 +305,31 @@ static inline void apply(and_state& s, chunk_ref const& c) {
                     KEEP_IF_NOT_EMPTY(data, block_type(card))
                 }
                 data += BYTES_BY_CARDINALITY(card);
+            }
+#if SLICED_AVX512
+        } else if (use_block_table(c.blocks, alive)) {
+            // few live blocks: each of them is reached through the table
+            block_table& t = get_block_tables().table;
+            t.build(c.data, c.blocks);
+            for (uint32_t i = 0; i != alive; ++i) {
+                const uint32_t id = live[i];
+                const uint32_t e = t.entry[id];
+                if (e != 0) {
+                    KEEP_IF_NOT_EMPTY(data + block_table::offset(e),
+                                      block_type(block_table::cardinality(e)))
+                }
+            }
+            t.clear(c.data, c.blocks);
+#endif
+        } else {
+            // few live blocks: look for each of them in the chunk
+            for (uint32_t i = 0; i != alive; ++i) {
+                const uint32_t id = live[i];
+                seek_block(h, end, data, id);
+                if (h == end) break;
+                if (*h == id) {
+                    KEEP_IF_NOT_EMPTY(data, block_type(*(h + 1) + 1))
+                }
             }
         }
     }
