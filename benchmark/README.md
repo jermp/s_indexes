@@ -64,7 +64,7 @@ smaller of two numbers is in bold when the difference is at least 10%.
 
 <!-- BEGIN RESULTS -->
 - Compared with: CRoaring v5.7.1
-- Slicing: commit 37e8112
+- Slicing: commit 08fbae0
 - Processor: Intel(R) Xeon(R) Processor
 - Compiler: g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, with `-O3 -march=native -DNDEBUG`
 - Each time is the minimum of 7 runs
@@ -92,67 +92,67 @@ smaller of two numbers is in bold when the difference is at least 10%.
 
 | Operation | Unit | Roaring | Slicing | Roaring / Slicing |
 |---|---|---:|---:|---:|
-| Decode | ns per integer | 0.11 | 0.11 | 0.98 |
-| Intersection of 2 lists | µs | 3.24 | **2.67** | 1.21 |
-| Intersection of 4 lists | µs | **1.65** | 2.23 | 0.74 |
-| Intersection of 8 lists | µs | **0.62** | 0.92 | 0.67 |
-| Intersection of 16 lists | µs | **0.40** | 0.50 | 0.79 |
-| Union of 2 lists | µs | 10.6 | 11.4 | 0.93 |
-| Union of 4 lists | µs | **17.0** | 20.3 | 0.84 |
-| Union of 8 lists | µs | **23.3** | 30.9 | 0.75 |
-| Union of 16 lists | µs | **32.6** | 48.1 | 0.68 |
-| Select | ns | 81.4 | 75.4 | 1.08 |
-| Contains | ns | **31.3** | 47.4 | 0.66 |
-| Next greater than or equal | ns | 46.8 | 47.3 | 0.99 |
+| Decode | ns per integer | 0.11 | 0.11 | 1.04 |
+| Intersection of 2 lists | µs | 3.19 | **2.22** | 1.44 |
+| Intersection of 4 lists | µs | 1.60 | 1.57 | 1.02 |
+| Intersection of 8 lists | µs | 0.61 | 0.66 | 0.92 |
+| Intersection of 16 lists | µs | 0.41 | 0.44 | 0.92 |
+| Union of 2 lists | µs | 10.6 | 10.5 | 1.01 |
+| Union of 4 lists | µs | **16.9** | 19.8 | 0.86 |
+| Union of 8 lists | µs | **23.3** | 30.5 | 0.76 |
+| Union of 16 lists | µs | **32.6** | 43.6 | 0.75 |
+| Select | ns | 81.4 | 74.8 | 1.09 |
+| Contains | ns | 31.3 | **26.1** | 1.20 |
+| Next greater than or equal | ns | 47.6 | **36.5** | 1.31 |
 
 #### Time on Census-1881
 
 | Operation | Unit | Roaring | Slicing | Roaring / Slicing |
 |---|---|---:|---:|---:|
-| Decode | ns per integer | **0.12** | 0.21 | 0.54 |
-| Intersection of 2 lists | µs | 0.30 | 0.30 | 0.99 |
-| Intersection of 4 lists | µs | 0.05 | 0.05 | 0.93 |
-| Intersection of 8 lists | µs | 0.08 | 0.08 | 0.90 |
-| Intersection of 16 lists | µs | 0.18 | 0.19 | 0.94 |
-| Union of 2 lists | µs | 3.37 | **2.85** | 1.18 |
-| Union of 4 lists | µs | 15.1 | **12.6** | 1.19 |
-| Union of 8 lists | µs | 47.2 | **40.2** | 1.17 |
-| Union of 16 lists | µs | 110 | **99.1** | 1.11 |
-| Select | ns | 21.5 | **17.8** | 1.21 |
-| Contains | ns | **13.6** | 15.9 | 0.86 |
-| Next greater than or equal | ns | 26.1 | **17.9** | 1.46 |
+| Decode | ns per integer | **0.12** | 0.22 | 0.53 |
+| Intersection of 2 lists | µs | 0.28 | **0.19** | 1.53 |
+| Intersection of 4 lists | µs | 0.05 | **0.04** | 1.15 |
+| Intersection of 8 lists | µs | 0.08 | 0.08 | 0.96 |
+| Intersection of 16 lists | µs | 0.18 | 0.19 | 0.93 |
+| Union of 2 lists | µs | 3.38 | **2.82** | 1.20 |
+| Union of 4 lists | µs | 15.0 | **11.1** | 1.35 |
+| Union of 8 lists | µs | 47.5 | **33.7** | 1.41 |
+| Union of 16 lists | µs | 111 | **84.7** | 1.31 |
+| Select | ns | 21.7 | **17.3** | 1.26 |
+| Contains | ns | 13.6 | 12.9 | 1.05 |
+| Next greater than or equal | ns | 26.4 | **16.2** | 1.63 |
 
 #### Time on Weather
 
 | Operation | Unit | Roaring | Slicing | Roaring / Slicing |
 |---|---|---:|---:|---:|
-| Decode | ns per integer | 0.19 | 0.20 | 0.95 |
-| Intersection of 2 lists | µs | 10.3 | 10.8 | 0.96 |
-| Intersection of 4 lists | µs | **4.50** | 5.12 | 0.88 |
-| Intersection of 8 lists | µs | 1.38 | **1.23** | 1.12 |
-| Intersection of 16 lists | µs | 1.01 | **0.77** | 1.31 |
-| Union of 2 lists | µs | **36.7** | 44.5 | 0.83 |
-| Union of 4 lists | µs | **82.7** | 95.9 | 0.86 |
-| Union of 8 lists | µs | **128** | 162 | 0.79 |
-| Union of 16 lists | µs | **227** | 291 | 0.78 |
-| Select | ns | 102 | **83.4** | 1.22 |
-| Contains | ns | **47.1** | 69.2 | 0.68 |
-| Next greater than or equal | ns | 88.7 | **78.8** | 1.13 |
+| Decode | ns per integer | 0.20 | 0.20 | 1.01 |
+| Intersection of 2 lists | µs | 10.0 | **8.69** | 1.15 |
+| Intersection of 4 lists | µs | 4.41 | **3.72** | 1.19 |
+| Intersection of 8 lists | µs | 1.38 | **1.01** | 1.36 |
+| Intersection of 16 lists | µs | 1.31 | **1.04** | 1.26 |
+| Union of 2 lists | µs | **37.5** | 42.4 | 0.88 |
+| Union of 4 lists | µs | 78.2 | 86.7 | 0.90 |
+| Union of 8 lists | µs | **122** | 154 | 0.80 |
+| Union of 16 lists | µs | **202** | 275 | 0.74 |
+| Select | ns | 88.6 | **75.0** | 1.18 |
+| Contains | ns | 42.6 | **33.4** | 1.27 |
+| Next greater than or equal | ns | 73.4 | **51.2** | 1.43 |
 
 #### Time on Wikileaks
 
 | Operation | Unit | Roaring | Slicing | Roaring / Slicing |
 |---|---|---:|---:|---:|
-| Decode | ns per integer | 1.44 | **0.23** | 6.26 |
-| Intersection of 2 lists | µs | 0.76 | **0.30** | 2.49 |
-| Intersection of 4 lists | µs | 0.18 | **0.12** | 1.46 |
-| Intersection of 8 lists | µs | 0.11 | 0.10 | 1.07 |
-| Intersection of 16 lists | µs | 0.20 | 0.22 | 0.91 |
-| Union of 2 lists | µs | 5.92 | **1.31** | 4.51 |
-| Union of 4 lists | µs | 15.4 | **4.72** | 3.27 |
-| Union of 8 lists | µs | 27.9 | **12.9** | 2.16 |
-| Union of 16 lists | µs | 40.8 | **33.4** | 1.22 |
-| Select | ns | 63.6 | **29.8** | 2.13 |
-| Contains | ns | 27.7 | **22.7** | 1.22 |
-| Next greater than or equal | ns | 36.8 | **24.8** | 1.49 |
+| Decode | ns per integer | 1.42 | **0.23** | 6.28 |
+| Intersection of 2 lists | µs | 0.75 | **0.30** | 2.53 |
+| Intersection of 4 lists | µs | 0.18 | **0.12** | 1.49 |
+| Intersection of 8 lists | µs | 0.11 | 0.10 | 1.06 |
+| Intersection of 16 lists | µs | 0.20 | 0.21 | 0.97 |
+| Union of 2 lists | µs | 5.93 | **1.30** | 4.55 |
+| Union of 4 lists | µs | 15.3 | **4.70** | 3.26 |
+| Union of 8 lists | µs | 28.1 | **12.7** | 2.22 |
+| Union of 16 lists | µs | 40.6 | **30.3** | 1.34 |
+| Select | ns | 63.5 | **29.3** | 2.17 |
+| Contains | ns | 27.7 | **18.3** | 1.51 |
+| Next greater than or equal | ns | 37.0 | **21.1** | 1.76 |
 <!-- END RESULTS -->
