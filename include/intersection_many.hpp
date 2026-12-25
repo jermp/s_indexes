@@ -33,7 +33,7 @@ struct and_state {
     uint8_t const* ptr[256];
     uint32_t gen[256];
     uint8_t cnt[256];  // 1..30: list size; 255: bitmap
-    uint8_t ids[2][256];
+    uint8_t ids[2][256 + 8];
     uint32_t g;
     alignas(64) uint8_t scratch[256][32];
     alignas(64) uint64_t whole[constants::chunk_size_in_64bit_words];
@@ -63,29 +63,67 @@ static inline void advance_to(s_sequence::iterator& it, uint32_t id) {
     }
 }
 
-/* and-s all the dense chunks; returns false if the result is empty */
-static inline bool and_dense(chunk_ref const* c, uint32_t n, uint64_t* out) {
-#if SLICED_AVX512
-    __m512i any = _mm512_setzero_si512();
-    for (uint32_t i = 0; i != constants::chunk_size / 512; ++i) {
-        __m512i v = _mm512_loadu_si512(c[0].data + 64 * i);
-        for (uint32_t k = 1; k != n; ++k) {
-            v = _mm512_and_si512(v, _mm512_loadu_si512(c[k].data + 64 * i));
+/*
+    All the chunks are dense. The first two bitmaps are and-ed entirely;
+    then only the blocks that are still non-empty are and-ed with the others.
+*/
+static inline size_t and_dense(and_state& s, chunk_ref const* c, uint32_t n,
+                               uint32_t base, uint32_t* out) {
+    static const uint32_t many = 96;  // of 256 blocks
+    uint8_t* whole = reinterpret_cast<uint8_t*>(s.whole);
+    uint8_t* live = s.ids[0];
+    uint8_t* next = s.ids[1];
+    uint32_t alive = 0;
+    uint8_t const* x = c[0].data;
+    for (uint32_t k = 1; k != n; ++k) {
+        uint8_t const* y = c[k].data;
+        if (k == 1 or alive > many) {
+            alive = 0;
+            for (uint32_t i = 0; i != 256; i += 2) {
+                const __m256i a =
+                    _mm256_and_si256(_mm256_loadu_si256((__m256i const*)(x + 32 * i)),
+                                     _mm256_loadu_si256((__m256i const*)(y + 32 * i)));
+                const __m256i b = _mm256_and_si256(
+                    _mm256_loadu_si256((__m256i const*)(x + 32 * i + 32)),
+                    _mm256_loadu_si256((__m256i const*)(y + 32 * i + 32)));
+                _mm256_store_si256((__m256i*)(whole + 32 * i), a);
+                _mm256_store_si256((__m256i*)(whole + 32 * i + 32), b);
+                live[alive] = i;
+                alive += !_mm256_testz_si256(a, a);
+                live[alive] = i + 1;
+                alive += !_mm256_testz_si256(b, b);
+            }
+        } else {
+            uint32_t kept = 0;
+            for (uint32_t i = 0; i != alive; ++i) {
+                const uint32_t id = live[i];
+                __m256i* block = (__m256i*)(whole + 32 * id);
+                const __m256i v =
+                    _mm256_and_si256(_mm256_load_si256(block),
+                                     _mm256_loadu_si256((__m256i const*)(y + 32 * id)));
+                _mm256_store_si256(block, v);
+                next[kept] = id;
+                kept += !_mm256_testz_si256(v, v);
+            }
+            alive = kept;
+            std::swap(live, next);
         }
-        any = _mm512_or_si512(any, v);
-        _mm512_store_si512(out + 8 * i, v);
+        if (alive == 0) return 0;
+        x = whole;
     }
-    return _mm512_test_epi64_mask(any, any) != 0;
-#else
-    uint64_t any = 0;
-    for (uint32_t i = 0; i != constants::chunk_size_in_64bit_words; ++i) {
-        uint64_t w = load_word(c[0].data + 8 * i);
-        for (uint32_t k = 1; k != n; ++k) w &= load_word(c[k].data + 8 * i);
-        any |= w;
-        out[i] = w;
+    if (alive > many) {
+        return decode_bitmap(s.whole, constants::chunk_size_in_64bit_words,
+                             base, out);
     }
-    return any != 0;
-#endif
+    uint32_t* p = out;
+    for (uint32_t i = 0; i != alive; ++i) {
+        const uint32_t id = live[i];
+        for (uint32_t w = 0; w != 4; ++w) {
+            const uint64_t word = s.whole[4 * id + w];
+            if (word) p = decode_word(word, base + 256 * id + 64 * w, p);
+        }
+    }
+    return size_t(p - out);
 }
 
 /*
@@ -156,11 +194,7 @@ static inline size_t and_chunks(chunk_ref* c, uint32_t n, uint32_t base,
 
     and_state& s = get_and_state();
 
-    if (c[0].blocks == 0) {  // all dense
-        if (!and_dense(c, n, s.whole)) return 0;
-        return decode_bitmap(s.whole, constants::chunk_size_in_64bit_words,
-                             base, out);
-    }
+    if (c[0].blocks == 0) return and_dense(s, c, n, base, out);
 
     uint32_t g = ++s.g;
     uint8_t* live = s.ids[0];
@@ -286,27 +320,35 @@ inline size_t intersection(std::vector<s_sequence>& sequences, uint32_t* out) {
     if (n == 0) return 0;
     uint32_t* in = out;
 
-    static thread_local std::vector<std::pair<uint32_t, uint32_t>> order;
     static thread_local std::vector<s_sequence::iterator> iterators;
     static thread_local std::vector<chunk_ref> chunks;
-    static thread_local std::vector<s_sequence> sorted;
-
-    // the smallest sequence leads; the cardinality is computed once
-    order.resize(n);
-    for (size_t i = 0; i != n; ++i) order[i] = {sequences[i].cardinality(), i};
-    std::sort(order.begin(), order.end());
-    sorted.resize(n);
-    for (size_t i = 0; i != n; ++i) sorted[i] = sequences[order[i].second];
-    for (size_t i = 0; i != n; ++i) sequences[i] = sorted[i];
-
+    static thread_local std::vector<uint64_t> order;
     iterators.resize(n);
     chunks.resize(n);
-    for (size_t i = 0; i != n; ++i) iterators[i] = sequences[i].begin();
+    order.resize(n);
+
+    /*
+        The sequence with fewest chunks leads. An iterator is created only
+        when its sequence is reached: most often the first few sequences
+        are enough to tell that the result is empty.
+    */
+    for (size_t i = 0; i != n; ++i) {
+        const uint64_t key = (uint64_t(sequences[i].begin().end) << 32) | i;
+        size_t j = i;
+        for (; j != 0 and order[j - 1] > key; --j) order[j] = order[j - 1];
+        order[j] = key;
+    }
+    iterators[0] = sequences[uint32_t(order[0])].begin();
+    size_t ready = 1;
 
     uint32_t candidate = iterators[0].id();
     size_t i = 1;
     while (candidate < 65536) {
         for (; i < n; ++i) {
+            if (i == ready) {
+                iterators[i] = sequences[uint32_t(order[i])].begin();
+                ++ready;
+            }
             advance_to(iterators[i], candidate);
             const uint32_t val = iterators[i].id();
             if (val != candidate) {

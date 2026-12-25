@@ -99,6 +99,59 @@ static inline __m256i pack_bytes(uint32_t mask, __m256i values) {
     return _mm256_maskz_compress_epi8(mask, values);
 }
 
+/*
+    Union of two sorted lists of at most 16 bytes each (a list can be empty).
+    The two lists are merged with a sorting network, so there are no
+    data-dependent branches. Writes base + v for each value v of the union.
+*/
+static inline uint32_t* union_bytes(uint8_t const* l, uint32_t card_l,
+                                    uint8_t const* r, uint32_t card_r,
+                                    uint32_t base, uint32_t* out) {
+    // 16-bit lanes, so that the padding (0xFFFF) is larger than any value
+    const __m256i pad = _mm256_set1_epi16(-1);
+    const __m256i a = _mm256_mask_cvtepu8_epi16(
+        pad, _bzhi_u32(0xFFFF, card_l), _mm_loadu_si128((__m128i const*)l));
+    const __m256i b = _mm256_mask_cvtepu8_epi16(
+        pad, _bzhi_u32(0xFFFF, card_r), _mm_loadu_si128((__m128i const*)r));
+    // a is increasing; b reversed is decreasing: compare lane i with 16 + i
+    const __m256i reversed = _mm256_permutexvar_epi16(
+        _mm256_setr_epi16(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0),
+        b);
+    __m512i v = _mm512_inserti64x4(
+        _mm512_castsi256_si512(_mm256_min_epu16(a, reversed)),
+        _mm256_max_epu16(a, reversed), 1);
+    __m512i p = _mm512_shuffle_i64x2(v, v, 0xB1);  // distance 8
+    v = _mm512_mask_max_epu16(_mm512_min_epu16(v, p), 0xFF00FF00, v, p);
+    p = _mm512_shuffle_epi32(v, _MM_PERM_BADC);  // distance 4
+    v = _mm512_mask_max_epu16(_mm512_min_epu16(v, p), 0xF0F0F0F0, v, p);
+    p = _mm512_shuffle_epi32(v, _MM_PERM_CDAB);  // distance 2
+    v = _mm512_mask_max_epu16(_mm512_min_epu16(v, p), 0xCCCCCCCC, v, p);
+    p = _mm512_rol_epi32(v, 16);  // distance 1
+    v = _mm512_mask_max_epu16(_mm512_min_epu16(v, p), 0xAAAAAAAA, v, p);
+
+    // drop the padding and the values equal to the previous one
+    const __m512i previous = _mm512_permutexvar_epi16(
+        _mm512_set_epi16(30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+                         16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1,
+                         0, 0),
+        v);
+    const uint32_t keep = (_mm512_cmpneq_epu16_mask(v, previous) | 1) &
+                          _mm512_cmplt_epu16_mask(v, _mm512_set1_epi16(256));
+    const __m512i packed = _mm512_maskz_compress_epi16(keep, v);
+    const uint32_t n = _mm_popcnt_u32(keep);
+    const __m512i bv = _mm512_set1_epi32(base);
+    _mm512_storeu_si512(
+        out, _mm512_add_epi32(
+                 bv, _mm512_cvtepu16_epi32(_mm512_castsi512_si256(packed))));
+    if (n > 16) {
+        _mm512_storeu_si512(
+            out + 16,
+            _mm512_add_epi32(bv, _mm512_cvtepu16_epi32(
+                                     _mm512_extracti64x4_epi64(packed, 1))));
+    }
+    return out + n;
+}
+
 #else
 
 static inline uint32_t* decode_word(uint64_t w, uint32_t base, uint32_t* out) {

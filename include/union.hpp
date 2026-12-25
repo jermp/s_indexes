@@ -20,6 +20,15 @@ namespace sliced {
     data_##ptr += bytes;                                            \
     ptr += 2;
 
+inline uint32_t decode_block(uint8_t const* data, int type, int cardinality,
+                             uint32_t base, uint32_t* out) {
+    if (type == type::sparse) {
+        return decode_sparse_block(data, cardinality, base, out);
+    }
+    return decode_bitmap(reinterpret_cast<uint64_t const*>(data),
+                         constants::block_size_in_64bit_words, base, out);
+}
+
 inline size_t ss_union_block(uint8_t const* l, uint8_t const* r, int card_l,
                       int card_r, uint32_t base, uint32_t* out) {
     assert(card_l > 0 and
@@ -68,14 +77,72 @@ inline size_t ds_union_block(uint8_t const* l, uint8_t const* r, int cardinality
                       constants::block_size_in_64bit_words, base, out);
 }
 
-inline uint32_t decode_block(uint8_t const* data, int type, int cardinality,
-                             uint32_t base, uint32_t* out) {
-    if (type == type::sparse) {
-        return decode_sparse_block(data, cardinality, base, out);
+#if SLICED_AVX512
+
+/* The union of a block that is in one of the two chunks, or in both. */
+static inline uint32_t* union_block_slow(uint8_t const* data_l, int cl,
+                                         uint8_t const* data_r, int cr,
+                                         uint32_t b, uint32_t* out) {
+    if (cr == 0) {
+        return out + decode_block(data_l, cl < 31 ? type::sparse : type::dense,
+                                  cl, b, out);
     }
-    return decode_bitmap(reinterpret_cast<uint64_t const*>(data),
-                         constants::block_size_in_64bit_words, base, out);
+    if (cl == 0) {
+        return out + decode_block(data_r, cr < 31 ? type::sparse : type::dense,
+                                  cr, b, out);
+    }
+    if (cl < 31 and cr < 31) {  // through a bitmap of 256 bits
+        uint64_t x[4] = {0, 0, 0, 0};
+        uncompress_sparse_block(data_l, cl, x);
+        uncompress_sparse_block(data_r, cr, x);
+        for (uint32_t w = 0; w != 4; ++w) {
+            if (x[w]) out = decode_word(x[w], b + 64 * w, out);
+        }
+        return out;
+    }
+    if (cl < 31) return out + ds_union_block(data_r, data_l, cl, b, out);
+    if (cr < 31) return out + ds_union_block(data_l, data_r, cr, b, out);
+    return out + or_bitmaps(data_l, data_r,
+                            constants::block_size_in_64bit_words, b, out);
 }
+
+/*
+    The headers of the two chunks are merged without branches that depend on
+    the data: a block that is in one chunk only is united with an empty list.
+*/
+inline size_t ss_union_chunk(uint8_t const* l, uint8_t const* r, int blocks_l,
+                             int blocks_r, uint32_t base, uint32_t* out) {
+    assert(blocks_l >= 1 and blocks_l <= 256);
+    assert(blocks_r >= 1 and blocks_r <= 256);
+    uint8_t const* data_l = l + blocks_l * 2;
+    uint8_t const* data_r = r + blocks_r * 2;
+    uint8_t const* end_l = data_l;
+    uint8_t const* end_r = data_r;
+    uint32_t* in = out;
+
+    while (l != end_l or r != end_r) {
+        const uint32_t id_l = l != end_l ? *l : 256;
+        const uint32_t id_r = r != end_r ? *r : 256;
+        const bool take_l = id_l <= id_r;
+        const bool take_r = id_r <= id_l;
+        const int cl = take_l ? *(l + 1) + 1 : 0;
+        const int cr = take_r ? *(r + 1) + 1 : 0;
+        const uint32_t b = base + (take_l ? id_l : id_r) * 256;
+        if (take_l and take_r and cl <= 16 and cr <= 16) {
+            out = union_bytes(data_l, cl, data_r, cr, b, out);
+        } else {
+            out = union_block_slow(data_l, cl, data_r, cr, b, out);
+        }
+        data_l += cl < 31 ? cl : 32;
+        data_r += cr < 31 ? cr : 32;
+        l += 2 * take_l;
+        r += 2 * take_r;
+    }
+
+    return size_t(out - in);
+}
+
+#else
 
 inline size_t ss_union_chunk(uint8_t const* l, uint8_t const* r, int blocks_l,
                       int blocks_r, uint32_t base, uint32_t* out) {
@@ -154,6 +221,8 @@ inline size_t ss_union_chunk(uint8_t const* l, uint8_t const* r, int blocks_l,
 
     return size_t(out - in);
 }
+
+#endif
 
 /* l is a bitmap of 2^16 bits, r is a sparse chunk */
 inline size_t ds_union_chunk(uint8_t const* l, uint8_t const* r, int blocks_r,
