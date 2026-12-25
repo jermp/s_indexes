@@ -7,20 +7,14 @@
 
 namespace sliced {
 
+/* cardinality must be less than 32 */
 inline bool sparse_block_contains(uint8_t const* begin, int cardinality,
-                           uint32_t value) {
-    // scalar code as fast as SIMD approach
-    for (int i = 0; i != cardinality; ++i) {
-        if (begin[i] > value) return false;
-        if (begin[i] == value) return true;
-    }
-    return false;
-
-    // (void)cardinality;
-    // __m256i c = _mm256_set1_epi8(value);
-    // __m256i v = _mm256_loadu_si256((__m256i const*)begin);
-    // __m256i res = _mm256_cmpeq_epi8(c, v);
-    // return _mm256_testz_si256(res, _mm256_setzero_si256());
+                                  uint32_t value) {
+    // all the values at once: no branch that depends on the data
+    const uint32_t equal = _mm256_movemask_epi8(
+        _mm256_cmpeq_epi8(_mm256_set1_epi8(value),
+                          _mm256_loadu_si256((__m256i const*)begin)));
+    return (equal & ((uint32_t(1) << cardinality) - 1)) != 0;
 }
 
 inline bool contains_sparse_chunk(uint8_t const* begin, int blocks,
@@ -29,12 +23,25 @@ inline bool contains_sparse_chunk(uint8_t const* begin, int blocks,
     uint8_t const* data = begin + blocks * 2;
     uint8_t const* end = data;
     const uint32_t block_id = value >> 8;
+#if SLICED_AVX512
+    find_block(begin, blocks, data, block_id);
+#else
     seek_block(begin, end, data, block_id);
-    if (begin == end or *begin != block_id) return false;
+#endif
+    /*
+        Whether the chunk has the block, and of which type, cannot be
+        predicted: both tests are done, also if there is no block (then they
+        read some bytes that are not of a block, which is safe), and the
+        answer is selected at the end.
+    */
+    const bool found = (begin != end) & (*begin == block_id);
     const int c = *(begin + 1) + 1;
+    const bool is_list = c < 31;
     value &= 255;
-    if (LIKELY(c < 31)) return sparse_block_contains(data, c, value);
-    return bitmap_contains(reinterpret_cast<uint64_t const*>(data), value);
+    const bool in_list = sparse_block_contains(data, is_list ? c : 0, value);
+    const bool in_bitmap =
+        bitmap_contains(reinterpret_cast<uint64_t const*>(data), value);
+    return found & (is_list ? in_list : in_bitmap);
 }
 
 inline bool s_sequence::contains(uint32_t value) const {

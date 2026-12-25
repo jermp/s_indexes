@@ -230,6 +230,9 @@ inline size_t ds_union_chunk(uint8_t const* l, uint8_t const* r, int blocks_r,
     static thread_local std::vector<uint64_t> x(
         constants::chunk_size_in_64bit_words);
     memcpy(x.data(), l, constants::chunk_size / 8);
+#if SLICED_AVX512
+    or_sparse_chunk(r, blocks_r, x.data());
+#else
     uint8_t const* data = r + blocks_r * 2;
     uint8_t const* end = data;
     for (; r != end; r += 2) {
@@ -246,6 +249,7 @@ inline size_t ds_union_chunk(uint8_t const* l, uint8_t const* r, int blocks_r,
             data += 32;
         }
     }
+#endif
     return decode_bitmap(x.data(), constants::chunk_size_in_64bit_words, base,
                          out);
 }

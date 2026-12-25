@@ -109,7 +109,7 @@ static inline size_t or_chunks(or_chunk_ref const* c, uint32_t n, uint32_t base,
         }
         or_sparse(c, n, s.whole);
         return decode_bitmap(s.whole, constants::chunk_size_in_64bit_words,
-                             base, out);
+                             base, out, true);
     }
 
 #if SLICED_AVX512
@@ -121,7 +121,7 @@ static inline size_t or_chunks(or_chunk_ref const* c, uint32_t n, uint32_t base,
             memset(s.whole, 0, constants::chunk_size / 8);
             or_sparse(c, n, s.whole);
             return decode_bitmap(s.whole, constants::chunk_size_in_64bit_words,
-                                 base, out);
+                                 base, out, true);
         }
     }
 #endif

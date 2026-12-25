@@ -133,6 +133,42 @@ static inline void seek_block(uint8_t const*& h, uint8_t const* end,
 #if SLICED_AVX512
 
 /*
+    For a query on one value: moves h to the first block whose id is >= id,
+    and data to its data, as seek_block does from the first block.
+
+    seek_block stops as soon as it finds the block, so that each step waits
+    for the one before, and where it stops cannot be predicted. Here all the
+    headers are read, 32 at a time, in a number of steps that depends on the
+    number of blocks only: the steps are independent of each other.
+*/
+static inline void find_block(uint8_t const*& h, uint32_t blocks,
+                              uint8_t const*& data, uint32_t id) {
+    const __m512i target = _mm512_set1_epi8(id);
+    const __m512i zero = _mm512_setzero_si512();
+    __m512i bytes_before = zero;
+    uint64_t blocks_before = 0;
+    for (uint32_t i = 0; i < blocks; i += 32) {
+        const __m512i v = _mm512_loadu_si512(h + 2 * i);
+        const uint32_t left = blocks - i;
+        const uint64_t valid = _bzhi_u64(~uint64_t(0), 2 * (left < 32 ? left : 32));
+        // the blocks before are a prefix, because the ids are sorted
+        const uint64_t before = _mm512_cmplt_epu8_mask(v, target) &
+                                0x5555555555555555ULL & valid;
+        const __m512i card = _mm512_srli_epi16(v, 8);  // cardinality - 1
+        const __m512i bytes = _mm512_mask_blend_epi16(
+            _mm512_cmpgt_epu16_mask(card, _mm512_set1_epi16(29)),
+            _mm512_add_epi16(card, _mm512_set1_epi16(1)),
+            _mm512_set1_epi16(32));
+        bytes_before = _mm512_add_epi64(
+            bytes_before,
+            _mm512_sad_epu8(_mm512_maskz_mov_epi8(before, bytes), zero));
+        blocks_before += _mm_popcnt_u64(before);
+    }
+    data += _mm512_reduce_add_epi64(bytes_before);
+    h += 2 * blocks_before;
+}
+
+/*
     What is needed to know of a block, given its cardinality n minus 1.
 
     list: if n <= 16, a mask with n bits set; otherwise min(n, 32), which is

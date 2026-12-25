@@ -7,23 +7,37 @@
 
 namespace sliced {
 
+/*
+    If any_word is true, the words equal to 0 are decoded as the other ones
+    rather than skipped with a branch: this is faster when it cannot be
+    predicted which words are 0, as in the result of a union.
+*/
 inline uint32_t decode_bitmap(uint64_t const* bitmap,
                               size_t size_in_64bit_words, uint32_t base,
-                              uint32_t* out) {
+                              uint32_t* out, bool any_word = false) {
+    (void)any_word;
     uint8_t const* bytes = reinterpret_cast<uint8_t const*>(bitmap);
     uint32_t* p = out;
     size_t i = 0;
 #if SLICED_AVX512
-    for (; i + 8 <= size_in_64bit_words; i += 8, base += 512) {
+    const size_t multiple_of_8 = size_in_64bit_words & ~size_t(7);
+    for (; i != multiple_of_8; i += 8, base += 512) {
         const __m512i v = _mm512_loadu_si512(bytes + 8 * i);
         if (_mm512_test_epi64_mask(v, v) == 0) continue;  // skip 512 zeros
+        if (any_word) {
+            for (uint32_t k = 0; k != 8; ++k) {
+                p = decode_word(load_word(bytes + 8 * (i + k)), base + 64 * k,
+                                p);
+            }
+            continue;
+        }
         for (uint32_t k = 0; k != 8; ++k) {
             const uint64_t w = load_word(bytes + 8 * (i + k));
             if (w) p = decode_word(w, base + 64 * k, p);
         }
     }
 #endif
-    for (; i != size_in_64bit_words; ++i, base += 64) {
+    for (; i < size_in_64bit_words; ++i, base += 64) {
         const uint64_t w = load_word(bytes + 8 * i);
         if (w) p = decode_word(w, base, p);
     }

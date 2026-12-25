@@ -95,7 +95,11 @@ inline uint32_t next_geq_sparse_chunk(uint8_t const* begin, int blocks,
     uint8_t const* data = begin + blocks * 2;
     uint8_t const* end = data;
     uint32_t block_id = value >> 8;
+#if SLICED_AVX512
+    find_block(begin, blocks, data, block_id);
+#else
     seek_block(begin, end, data, block_id);
+#endif
 
     if (begin != end) {
         uint32_t id = *begin;
