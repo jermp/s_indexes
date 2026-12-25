@@ -16,6 +16,9 @@ namespace sliced {
 
 namespace many {
 
+/* sparse chunks with this many blocks in total are or-ed through a bitmap */
+static const uint32_t or_through_bitmap = 256;
+
 struct or_chunk_ref {
     uint8_t const* data;
     uint32_t blocks;  // 0 if the chunk is dense
@@ -42,6 +45,8 @@ static inline void or_words(uint64_t* to, uint8_t const* from) {
                                       _mm256_loadu_si256((__m256i const*)from)));
 }
 
+#if !SLICED_AVX512
+
 /* or-s a sparse chunk into a bitmap of 2^16 bits */
 static inline void or_sparse_chunk(uint8_t const* h, uint32_t blocks,
                                    uint64_t* bitmap) {
@@ -50,14 +55,36 @@ static inline void or_sparse_chunk(uint8_t const* h, uint32_t blocks,
     for (; h != end; h += 2) {
         const uint32_t id = *h;
         const int c = *(h + 1) + 1;
-        uint64_t* block = bitmap + id * constants::block_size_in_64bit_words;
-        if (LIKELY(c < 31)) {
-            uncompress_sparse_block(data, c, block);
-            data += c;
-        } else {
-            or_words(block, data);
-            data += 32;
-        }
+        __m256i* block =
+            (__m256i*)(bitmap + id * constants::block_size_in_64bit_words);
+        _mm256_storeu_si256(block, _mm256_or_si256(_mm256_loadu_si256(block),
+                                                   block_bitmap(data, c)));
+        data += BYTES_BY_CARDINALITY(c);
+    }
+}
+
+#endif
+
+/* or-s a dense chunk into a bitmap of 2^16 bits */
+static inline void or_dense_chunk(uint8_t const* from, uint64_t* bitmap) {
+    for (uint32_t i = 0; i != constants::chunk_size / 8; i += 64) {
+        __m256i* to = (__m256i*)(reinterpret_cast<uint8_t*>(bitmap) + i);
+        const __m256i a =
+            _mm256_or_si256(_mm256_loadu_si256(to),
+                            _mm256_loadu_si256((__m256i const*)(from + i)));
+        const __m256i b = _mm256_or_si256(
+            _mm256_loadu_si256(to + 1),
+            _mm256_loadu_si256((__m256i const*)(from + i + 32)));
+        _mm256_storeu_si256(to, a);
+        _mm256_storeu_si256(to + 1, b);
+    }
+}
+
+/* or-s the sparse chunks of c[0..n) into a bitmap of 2^16 bits */
+static inline void or_sparse(or_chunk_ref const* c, uint32_t n,
+                             uint64_t* bitmap) {
+    for (uint32_t i = 0; i != n; ++i) {
+        if (c[i].blocks != 0) or_sparse_chunk(c[i].data, c[i].blocks, bitmap);
     }
 }
 
@@ -77,17 +104,27 @@ static inline size_t or_chunks(or_chunk_ref const* c, uint32_t n, uint32_t base,
                 memcpy(s.whole, c[i].data, constants::chunk_size / 8);
                 first = false;
             } else {
-                for (uint32_t k = 0; k != constants::chunk_size / 256; ++k) {
-                    or_words(s.whole + 4 * k, c[i].data + 32 * k);
-                }
+                or_dense_chunk(c[i].data, s.whole);
             }
         }
-        for (uint32_t i = 0; i != n; ++i) {
-            if (c[i].blocks != 0) or_sparse_chunk(c[i].data, c[i].blocks, s.whole);
-        }
+        or_sparse(c, n, s.whole);
         return decode_bitmap(s.whole, constants::chunk_size_in_64bit_words,
                              base, out);
     }
+
+#if SLICED_AVX512
+    {
+        // many blocks: through a bitmap of the whole chunk
+        uint32_t blocks = 0;
+        for (uint32_t i = 0; i != n; ++i) blocks += c[i].blocks;
+        if (blocks >= or_through_bitmap) {
+            memset(s.whole, 0, constants::chunk_size / 8);
+            or_sparse(c, n, s.whole);
+            return decode_bitmap(s.whole, constants::chunk_size_in_64bit_words,
+                                 base, out);
+        }
+    }
+#endif
 
     uint64_t touched[4] = {0, 0, 0, 0};
     for (uint32_t i = 0; i != n; ++i) {
@@ -111,14 +148,14 @@ static inline size_t or_chunks(or_chunk_ref const* c, uint32_t n, uint32_t base,
                     } else {
                         _mm256_store_si256((__m256i*)block,
                                            _mm256_setzero_si256());
-                        uncompress_sparse_block(s.ptr[id], s.cnt[id], block);
+                        or_sparse_block(s.ptr[id], s.cnt[id], block);
                     }
                     s.cnt[id] = or_state::merged;
                 }
                 if (t == or_state::bitmap) {
                     or_words(block, data);
                 } else {
-                    uncompress_sparse_block(data, card, block);
+                    or_sparse_block(data, card, block);
                 }
             }
             data += BYTES_BY_CARDINALITY(card);

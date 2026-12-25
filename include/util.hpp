@@ -130,6 +130,88 @@ static inline void seek_block(uint8_t const*& h, uint8_t const* end,
     }
 }
 
+#if SLICED_AVX512
+
+/*
+    An index of the blocks of a sparse chunk: which blocks the chunk has and,
+    for its i-th block, where the data of the block begins. With it, the
+    blocks that two chunks have in common are found with a bitwise and, and
+    each of them is reached without scanning the headers.
+*/
+struct chunk_index {
+    uint64_t present[4];  // one bit per block id
+    uint32_t before[4];   // number of blocks before each word of present
+    uint8_t const* headers;
+    uint8_t const* data;
+    alignas(64) uint16_t offset[256];  // of the data of the i-th block
+
+    inline void build(uint8_t const* h, uint32_t blocks) {
+        headers = h;
+        data = h + 2 * blocks;
+        const __m512i zero = _mm512_setzero_si512();
+        __m256i p = _mm256_setzero_si256();
+        uint32_t o = 0;
+        for (uint32_t i = 0; i < blocks; i += 32) {
+            const uint32_t n = blocks - i < 32 ? blocks - i : 32;
+            const __m512i v = _mm512_maskz_loadu_epi8(
+                _bzhi_u64(~uint64_t(0), 2 * n), h + 2 * i);
+            // the bytes taken by each block
+            const __m512i card = _mm512_srli_epi16(v, 8);  // cardinality - 1
+            const __m512i bytes = _mm512_maskz_mov_epi16(
+                _bzhi_u32(~uint32_t(0), n),
+                _mm512_mask_blend_epi16(
+                    _mm512_cmpgt_epu16_mask(card, _mm512_set1_epi16(29)),
+                    _mm512_add_epi16(card, _mm512_set1_epi16(1)),
+                    _mm512_set1_epi16(32)));
+            // prefix sums: inside each group of 4 blocks, then across groups
+            __m512i sum = bytes;
+            sum = _mm512_add_epi16(sum, _mm512_slli_epi64(sum, 16));
+            sum = _mm512_add_epi16(sum, _mm512_slli_epi64(sum, 32));
+            const __m512i total = _mm512_srli_epi64(sum, 48);
+            __m512i groups = total;
+            groups = _mm512_add_epi64(groups,
+                                      _mm512_alignr_epi64(groups, zero, 7));
+            groups = _mm512_add_epi64(groups,
+                                      _mm512_alignr_epi64(groups, zero, 6));
+            groups = _mm512_add_epi64(groups,
+                                      _mm512_alignr_epi64(groups, zero, 4));
+            const __m512i carry = _mm512_shuffle_epi8(
+                _mm512_sub_epi64(groups, total),
+                _mm512_set4_epi32(0x09080908, 0x09080908, 0x01000100,
+                                  0x01000100));
+            // sum - bytes: the blocks before, in this group of 4
+            _mm512_storeu_si512(
+                offset + i,
+                _mm512_add_epi16(_mm512_add_epi16(_mm512_sub_epi16(sum, bytes),
+                                                  carry),
+                                 _mm512_set1_epi16(o)));
+            o += _mm_cvtsi128_si32(_mm512_castsi512_si128(
+                _mm512_alignr_epi64(groups, groups, 7)));
+            p = _mm256_or_si256(
+                p, bitmap_of_bytes(_mm512_cvtepi16_epi8(v), n));
+        }
+        _mm256_storeu_si256((__m256i*)present, p);
+        before[0] = 0;
+        for (uint32_t w = 1; w != 4; ++w) {
+            before[w] = before[w - 1] + _mm_popcnt_u64(present[w - 1]);
+        }
+    }
+};
+
+struct chunk_index_pair {
+    chunk_index l, r;
+};
+
+static inline chunk_index_pair& get_chunk_indexes() {
+    static thread_local chunk_index_pair p;
+    return p;
+}
+
+/* chunks with fewer blocks are scanned instead */
+static const uint32_t min_blocks_to_index = 4;
+
+#endif
+
 struct parameters {
     parameters()
         : collection_filename("")

@@ -255,6 +255,7 @@ struct s_index::builder {
         }
 
         m_offsets.pop_back();
+        m_sequences.resize(m_sequences.size() + constants::input_slack, 0);
 
         stats.blocks_header_bits =
             stats.dense_blocks * 16 + stats.sparse_blocks * 8;
@@ -284,7 +285,9 @@ struct s_sequence::builder {
     builder() {}
 
     statistics build(uint32_t const* data, size_t n) {
-        return encode_sequence(data, n, m_out);
+        statistics stats = encode_sequence(data, n, m_out);
+        m_out.resize(m_out.size() + constants::input_slack, 0);
+        return stats;
     }
 
     uint8_t const* data() const {

@@ -72,7 +72,7 @@ inline size_t ds_union_block(uint8_t const* l, uint8_t const* r, int cardinality
                       uint32_t base, uint32_t* out) {
     uint64_t x[4];
     memcpy(x, l, constants::block_size / 8);
-    uncompress_sparse_block(r, cardinality, x);
+    or_sparse_block(r, cardinality, x);
     return or_bitmaps(l, reinterpret_cast<uint8_t const*>(x),
                       constants::block_size_in_64bit_words, base, out);
 }
@@ -93,8 +93,8 @@ static inline uint32_t* union_block_slow(uint8_t const* data_l, int cl,
     }
     if (cl < 31 and cr < 31) {  // through a bitmap of 256 bits
         uint64_t x[4] = {0, 0, 0, 0};
-        uncompress_sparse_block(data_l, cl, x);
-        uncompress_sparse_block(data_r, cr, x);
+        or_sparse_block(data_l, cl, x);
+        or_sparse_block(data_r, cr, x);
         for (uint32_t w = 0; w != 4; ++w) {
             if (x[w]) out = decode_word(x[w], b + 64 * w, out);
         }
@@ -237,7 +237,7 @@ inline size_t ds_union_chunk(uint8_t const* l, uint8_t const* r, int blocks_r,
         uint64_t* block =
             x.data() + *r * constants::block_size_in_64bit_words;
         if (LIKELY(c < 31)) {
-            uncompress_sparse_block(data, c, block);
+            or_sparse_block(data, c, block);
             data += c;
         } else {
             for (uint32_t k = 0; k != 4; ++k) {

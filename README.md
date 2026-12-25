@@ -248,14 +248,21 @@ size_t pairwise_intersection(s_sequence const& l, s_sequence const& r, uint32_t*
 size_t pairwise_union(s_sequence const& l, s_sequence const& r, uint32_t* out);
 
 /* writes the result of the intersection between the
-   sequences to the output buffer, returning the size of the result */
-size_t intersection(std::vector<s_sequence>& sequences, uint32_t* out);
+   sequences to the output buffer, returning the size of the result;
+   if the first two sequences are known to be the smallest ones,
+   pass smallest_first = true to skip the computation of the sizes */
+size_t intersection(std::vector<s_sequence>& sequences, uint32_t* out,
+                    bool smallest_first = false);
 
 /* writes the result of the union between the
    sequences to the output buffer, returning the size of the result */
 size_t union_many(std::vector<s_sequence>& sequences, uint32_t* out);
 
 ```
+
+The functions that write integers can write up to `constants::output_slack`
+(64) values after the last valid one: an output buffer must be large enough for
+the result plus that many spare entries.
 
 The source `src` folder contains programs to benchmark such operations.
 
@@ -322,6 +329,8 @@ A test query log can be generated with
 
 An example microbenchmark
 -----
+A more recent and complete comparison with Roaring (space, decoding, intersections and unions of 2 and more lists, select, contains, next_geq) is in the directory [`benchmark`](benchmark), with a script to repeat it.
+
 In the following microbenchmark we show the number of bits per integer (bpi) and average microseconds per list intersection query with 2 sequences.
 
 We compare Slicing with Roaring [1] and Partitioned Elias-Fano [2].

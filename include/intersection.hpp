@@ -132,16 +132,55 @@ inline size_t ds_intersect_block(uint8_t const* l, uint8_t const* r, int card,
 #endif
 }
 
+/* two blocks with the same id, given their data and cardinalities */
+static inline size_t intersect_blocks(uint8_t const* l, int cl,
+                                      uint8_t const* r, int cr, uint32_t b,
+                                      uint32_t* out) {
+    if (LIKELY(cl < 31)) {
+        if (LIKELY(cr < 31)) return ss_intersect_block(l, r, cl, cr, b, out);
+        return ds_intersect_block(r, l, cl, b, out);
+    }
+    if (LIKELY(cr < 31)) return ds_intersect_block(l, r, cr, b, out);
+    return and_bitmaps(l, r, constants::block_size_in_64bit_words, b, out);
+}
+
 inline size_t ss_intersect_chunk(uint8_t const* l, uint8_t const* r,
                                  int blocks_l, int blocks_r, uint32_t base,
                                  uint32_t* out) {
     assert(blocks_l >= 1 and blocks_l <= 256);
     assert(blocks_r >= 1 and blocks_r <= 256);
+    uint32_t* tmp = out;
+
+#if SLICED_AVX512
+    if (uint32_t(blocks_l) >= min_blocks_to_index and
+        uint32_t(blocks_r) >= min_blocks_to_index) {
+        chunk_index_pair& x = get_chunk_indexes();
+        x.l.build(l, blocks_l);
+        x.r.build(r, blocks_r);
+        for (uint32_t w = 0; w != 4; ++w) {
+            const uint64_t pl = x.l.present[w], pr = x.r.present[w];
+            for (uint64_t common = pl & pr; common != 0;
+                 common &= common - 1) {
+                const uint32_t bit = __builtin_ctzll(common);
+                const uint32_t il =
+                    x.l.before[w] + _mm_popcnt_u64(_bzhi_u64(pl, bit));
+                const uint32_t ir =
+                    x.r.before[w] + _mm_popcnt_u64(_bzhi_u64(pr, bit));
+                tmp += intersect_blocks(x.l.data + x.l.offset[il],
+                                        l[2 * il + 1] + 1,
+                                        x.r.data + x.r.offset[ir],
+                                        r[2 * ir + 1] + 1,
+                                        base + (64 * w + bit) * 256, tmp);
+            }
+        }
+        return size_t(tmp - out);
+    }
+#endif
+
     uint8_t const* data_l = l + blocks_l * 2;
     uint8_t const* data_r = r + blocks_r * 2;
     uint8_t const* end_l = data_l;
     uint8_t const* end_r = data_r;
-    uint32_t* tmp = out;
 
     while (true) {
         seek_block(l, end_l, data_l, *r);
@@ -150,41 +189,11 @@ inline size_t ss_intersect_chunk(uint8_t const* l, uint8_t const* r,
         if (r == end_r) break;
         if (*l != *r) continue;
 
-        const uint32_t b = base + *l * 256;
         const int cl = *(l + 1) + 1;
         const int cr = *(r + 1) + 1;
-        int bl = 32;
-        int br = 32;
-        int type_l = type::dense;
-        int type_r = type::dense;
-        if (LIKELY(cl < 31)) {
-            bl = cl;
-            type_l = type::sparse;
-        }
-        if (LIKELY(cr < 31)) {
-            br = cr;
-            type_r = type::sparse;
-        }
-
-        switch (block_pair(type_l, type_r)) {
-            case block_pair(type::sparse, type::sparse):
-                tmp += ss_intersect_block(data_l, data_r, cl, cr, b, tmp);
-                break;
-            case block_pair(type::sparse, type::dense):
-                tmp += ds_intersect_block(data_r, data_l, cl, b, tmp);
-                break;
-            case block_pair(type::dense, type::sparse):
-                tmp += ds_intersect_block(data_l, data_r, cr, b, tmp);
-                break;
-            case block_pair(type::dense, type::dense):
-                tmp += and_bitmaps(data_l, data_r,
-                                   constants::block_size_in_64bit_words, b,
-                                   tmp);
-                break;
-            default:
-                assert(false);
-                __builtin_unreachable();
-        }
+        tmp += intersect_blocks(data_l, cl, data_r, cr, base + *l * 256, tmp);
+        const int bl = BYTES_BY_CARDINALITY(cl);
+        const int br = BYTES_BY_CARDINALITY(cr);
 
         data_l += bl;
         data_r += br;

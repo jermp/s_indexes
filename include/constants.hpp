@@ -24,5 +24,9 @@ static const uint32_t not_found = uint32_t(-1);
    the last valid one: output buffers must have this many spare entries. */
 static const uint32_t output_slack = 64;
 
+/* The operations can read up to this many bytes past the end of the
+   compressed data: the builders append them. */
+static const uint32_t input_slack = 64;
+
 }  // namespace constants
 }  // namespace sliced

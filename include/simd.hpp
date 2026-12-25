@@ -100,6 +100,60 @@ static inline __m256i pack_bytes(uint32_t mask, __m256i values) {
 }
 
 /*
+    The bitmap of 256 bits of a sorted list of n distinct bytes, n <= 32,
+    without going through memory. A byte v sets bit (v & 7) of byte (v >> 3)
+    of the bitmap. The values that fall in the same byte of the bitmap are
+    consecutive in the list and at most 8: their bits are or-ed with three
+    shifts, and the last value of each group is moved to its place.
+*/
+static inline __m256i bitmap_of_bytes(__m256i v, uint32_t n) {
+    const uint32_t valid = _bzhi_u32(~uint32_t(0), n);
+    const __m256i iota = _mm256_setr_epi8(
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+        20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31);
+    const __m256i one_hot = _mm256_setr_epi8(
+        1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 4, 8, 16,
+        32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0);
+    __m256i bits = _mm256_maskz_shuffle_epi8(
+        valid, one_hot, _mm256_and_si256(v, _mm256_set1_epi8(7)));
+    const __m256i byte =
+        _mm256_and_si256(_mm256_srli_epi16(v, 3), _mm256_set1_epi8(31));
+
+#define SLICED_OR_PREVIOUS(d)                                                \
+    {                                                                        \
+        const __m256i from = _mm256_sub_epi8(iota, _mm256_set1_epi8(d));     \
+        const uint32_t same =                                                \
+            _mm256_cmpeq_epi8_mask(_mm256_permutexvar_epi8(from, byte),      \
+                                   byte) &                                   \
+            valid & (valid << d);                                            \
+        bits = _mm256_or_si256(                                              \
+            bits, _mm256_maskz_permutexvar_epi8(same, from, bits));          \
+    }
+    SLICED_OR_PREVIOUS(1)
+    SLICED_OR_PREVIOUS(2)
+    SLICED_OR_PREVIOUS(4)
+#undef SLICED_OR_PREVIOUS
+
+    // the last value of each group
+    const __m256i next = _mm256_add_epi8(iota, _mm256_set1_epi8(1));
+    const uint32_t last =
+        (_mm256_cmpneq_epi8_mask(_mm256_permutexvar_epi8(next, byte), byte) |
+         ~(valid >> 1)) &
+        valid;
+    // which bytes of the bitmap are not zero
+    const __m512i one = _mm512_set1_epi32(1);
+    const uint32_t present = _mm512_reduce_or_epi32(_mm512_or_si512(
+        _mm512_maskz_sllv_epi32(
+            last & 0xFFFF, one,
+            _mm512_cvtepu8_epi32(_mm256_castsi256_si128(byte))),
+        _mm512_maskz_sllv_epi32(
+            last >> 16, one,
+            _mm512_cvtepu8_epi32(_mm256_extracti128_si256(byte, 1)))));
+    return _mm256_maskz_expand_epi8(present,
+                                    _mm256_maskz_compress_epi8(last, bits));
+}
+
+/*
     Union of two sorted lists of at most 16 bytes each (a list can be empty).
     The two lists are merged with a sorting network, so there are no
     data-dependent branches. Writes base + v for each value v of the union.

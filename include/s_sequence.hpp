@@ -1,5 +1,7 @@
 #pragma once
 
+#include <immintrin.h>
+
 #include "constants.hpp"
 
 namespace sliced {
@@ -43,9 +45,34 @@ struct s_sequence {
     }
 
     inline uint32_t cardinality() const {
+        static const uint32_t a = constants::associativity;
         auto const* h = header();
+        auto const* p = pointers();
         uint32_t c = 0;
-        for (uint32_t i = 0; i != chunks; ++i) {
+        uint32_t i = 0;
+        // a pointer has the cardinality of the a chunks that it skips
+        for (; i + a <= chunks; i += a) {
+            c += *p;
+            p += 2;
+            h += 4 * a;
+        }
+        // four chunk headers at a time: cardinality - 1 is the second of
+        // the four 16-bit fields of a header
+        __m256i sum = _mm256_setzero_si256();
+        for (; i + 4 <= chunks; i += 4) {
+            sum = _mm256_add_epi64(
+                sum, _mm256_and_si256(
+                         _mm256_srli_epi64(
+                             _mm256_loadu_si256((__m256i const*)h), 16),
+                         _mm256_set1_epi64x(0xFFFF)));
+            c += 4;
+            h += 16;
+        }
+        const __m128i half = _mm_add_epi64(_mm256_castsi256_si128(sum),
+                                           _mm256_extracti128_si256(sum, 1));
+        c += uint32_t(_mm_cvtsi128_si64(half)) +
+             uint32_t(_mm_extract_epi64(half, 1));
+        for (; i != chunks; ++i) {
             c += *(h + 1) + 1;
             h += 4;
         }
